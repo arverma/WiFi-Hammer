@@ -9,7 +9,12 @@
 
   let cachedClientId = null;
   let cachedOS = null;
+  const QUEUE_KEY = "ga_event_queue";
+  const QUEUE_MAX_EVENTS = 20;
+  const QUEUE_MAX_AGE_MS = 48 * 60 * 60 * 1000; // GA accepts backdated events up to 72h
   let cachedChromeVersion = null;
+  let cachedAppVersion = null;
+  let flushing = false;
   let cachedSession = null;
   let sessionPromise = null;
 
@@ -61,6 +66,22 @@
       }
     } catch {
       // Ignore errors when querying platform info
+    }
+    return "unknown";
+  }
+
+  function getAppVersion() {
+    if (cachedAppVersion) return cachedAppVersion;
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function") {
+        const version = chrome.runtime.getManifest()?.version;
+        if (typeof version === "string" && version) {
+          cachedAppVersion = version;
+          return cachedAppVersion;
+        }
+      }
+    } catch {
+      // fall through
     }
     return "unknown";
   }
@@ -167,7 +188,7 @@
   function sanitizeParams(rawParams = {}) {
     const clean = {};
     for (const [key, val] of Object.entries(rawParams)) {
-      if (key === "os" || key === "chrome_version" || key === "client_id") continue;
+      if (key === "os" || key === "chrome_version" || key === "app_version" || key === "client_id") continue;
       const sanitized = sanitizeParam(val);
       if (sanitized !== null) {
         clean[key] = sanitized;
@@ -176,65 +197,133 @@
     return clean;
   }
 
-  async function trackEvent(name, params = {}) {
+  // Returns the GA endpoint URL, or null when credentials are missing/invalid.
+  function getEndpointUrl() {
+    const config = getConfig();
+    if (!config || !config.MEASUREMENT_ID || !config.API_SECRET) return null;
+    const measurementId = String(config.MEASUREMENT_ID).trim();
+    const apiSecret = String(config.API_SECRET).trim();
+    if (!measurementId.startsWith("G-") || apiSecret.length === 0) return null;
+    return `${GA_ENDPOINT}?measurement_id=${encodeURIComponent(measurementId)}&api_secret=${encodeURIComponent(apiSecret)}`;
+  }
+
+  // Builds one sanitized event with the privacy guarantees applied.
+  async function buildEvent(name, params) {
+    const os = await getPlatformOS();
+    const chromeVersion = await getChromeVersion();
+    const session = await getSession();
+    const eventParams = {
+      os,
+      chrome_version: chromeVersion,
+      app_version: getAppVersion(),
+      session_id: session.id,
+      ...EVENT_PARAMS_DEFAULTS,
+      ...sanitizeParams(params)
+    };
+    eventParams.session_id = session.id;
+    eventParams.engagement_time_msec = Number.isFinite(params.engagement_time_msec)
+      ? params.engagement_time_msec
+      : EVENT_PARAMS_DEFAULTS.engagement_time_msec;
+    return { name: String(name).slice(0, 40), params: eventParams };
+  }
+
+  // Throws on network failure (no-cors fetch rejects only when the request cannot be made).
+  async function postEvent(url, clientId, event, timestampMs) {
+    if (typeof fetch !== "function") return;
+    const payload = { client_id: clientId, events: [event] };
+    if (Number.isFinite(timestampMs)) payload.timestamp_micros = Math.round(timestampMs * 1000);
+    await fetch(url, { method: "POST", mode: "no-cors", body: JSON.stringify(payload) });
+  }
+
+  function freshQueue(value, now = Date.now()) {
+    if (!Array.isArray(value)) return [];
+    return value
+      .filter((e) => e && typeof e.name === "string" && e.params && Number.isFinite(e.ts) && now - e.ts <= QUEUE_MAX_AGE_MS)
+      .slice(-QUEUE_MAX_EVENTS);
+  }
+
+  async function readQueue() {
     try {
-      // 1. Silent offline check
-      if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        return false;
-      }
+      const stored = await chrome.storage.local.get(QUEUE_KEY);
+      return freshQueue(stored?.[QUEUE_KEY]);
+    } catch {
+      return [];
+    }
+  }
 
-      // 2. Validate credentials
-      const config = getConfig();
-      if (!config || !config.MEASUREMENT_ID || !config.API_SECRET) {
-        // Silently skip if user hasn't configured credentials yet
-        return false;
-      }
+  async function enqueueEvent(event) {
+    try {
+      const queue = await readQueue();
+      queue.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        name: event.name,
+        params: event.params,
+        ts: Date.now()
+      });
+      await chrome.storage.local.set({ [QUEUE_KEY]: queue.slice(-QUEUE_MAX_EVENTS) });
+    } catch {
+      // Queueing is best-effort.
+    }
+  }
 
-      const measurementId = String(config.MEASUREMENT_ID).trim();
-      const apiSecret = String(config.API_SECRET).trim();
-      if (!measurementId.startsWith("G-") || apiSecret.length === 0) {
-        return false;
+  // Sends queued events oldest-first; an entry is removed only after its send succeeds.
+  async function flushEventQueue() {
+    if (flushing) return 0;
+    flushing = true;
+    let sent = 0;
+    try {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return 0;
+      const url = getEndpointUrl();
+      if (!url) return 0;
+      const clientId = await getClientId();
+      if (!clientId) return 0;
+      while (true) {
+        const queue = await readQueue();
+        const head = queue[0];
+        if (!head) break;
+        try {
+          await postEvent(url, clientId, { name: head.name, params: head.params }, head.ts);
+        } catch {
+          break;
+        }
+        const current = await readQueue();
+        const rest = current.filter((e) => e.id !== head.id);
+        await chrome.storage.local.set({ [QUEUE_KEY]: rest });
+        sent++;
       }
+    } catch {
+      // Fail silently
+    } finally {
+      flushing = false;
+    }
+    return sent;
+  }
 
-      // 3. Resolve client_id, platform OS, and Chrome version
+  // options.queueIfOffline: keep the event and resend it once the network is back.
+  async function trackEvent(name, params = {}, options = {}) {
+    try {
+      const url = getEndpointUrl();
+      if (!url) return false;
+
       const clientId = await getClientId();
       if (!clientId) return false;
 
-      const os = await getPlatformOS();
-      const chromeVersion = await getChromeVersion();
-      const session = await getSession();
+      const event = await buildEvent(name, params);
+      const queueIfOffline = options?.queueIfOffline === true;
 
-      // 4. Assemble payload with strict privacy guarantees
-      const eventParams = {
-        os,
-        chrome_version: chromeVersion,
-        session_id: session.id,
-        ...EVENT_PARAMS_DEFAULTS,
-        ...sanitizeParams(params)
-      };
-      eventParams.session_id = session.id;
-      eventParams.engagement_time_msec = Number.isFinite(params.engagement_time_msec)
-        ? params.engagement_time_msec
-        : EVENT_PARAMS_DEFAULTS.engagement_time_msec;
-
-      const url = `${GA_ENDPOINT}?measurement_id=${encodeURIComponent(measurementId)}&api_secret=${encodeURIComponent(apiSecret)}`;
-      const payload = {
-        client_id: clientId,
-        events: [
-          {
-            name: String(name).slice(0, 40),
-            params: eventParams
-          }
-        ]
-      };
-
-      if (typeof fetch === "function") {
-        await fetch(url, {
-          method: "POST",
-          mode: "no-cors",
-          body: JSON.stringify(payload)
-        });
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        if (queueIfOffline) await enqueueEvent(event);
+        return false;
       }
+
+      try {
+        await postEvent(url, clientId, event);
+      } catch {
+        // Wi-Fi up but internet down: navigator.onLine is still true here.
+        if (queueIfOffline) await enqueueEvent(event);
+        return false;
+      }
+      void flushEventQueue();
       return true;
     } catch {
       // Fail silently on network errors or fetch exceptions
@@ -244,6 +333,8 @@
 
   const api = {
     trackEvent,
+    flushEventQueue,
+    getAppVersion,
     getClientId,
     getPlatformOS,
     getChromeVersion,
@@ -257,10 +348,12 @@
   if (typeof self !== "undefined") {
     self.WiFiHammerAnalytics = api;
     self.trackEvent = trackEvent;
+    self.flushEventQueue = flushEventQueue;
   }
   if (typeof globalThis !== "undefined") {
     globalThis.WiFiHammerAnalytics = api;
     globalThis.trackEvent = trackEvent;
+    globalThis.flushEventQueue = flushEventQueue;
   }
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
