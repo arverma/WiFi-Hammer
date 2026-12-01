@@ -27,7 +27,10 @@ const ANALYTICS_CONFIG = {
   UNINSTALL_URL: "https://forms.gle/YOUR_FORM_ID",
   UNINSTALL_PARAM_MAP: {
     // version: "entry.1111111111",
-    // os: "entry.2222222222"
+    // os: "entry.2222222222",
+    // days: "entry.3333333333",
+    // attempts: "entry.4444444444",
+    // successes: "entry.5555555555"
   }
 };
 

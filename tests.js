@@ -166,11 +166,38 @@ const mappedUninstallUrl = new URL(context.testBuildUninstallURL({
   baseUrl: "https://docs.google.com/forms/d/e/X/viewform",
   version: "1.0.8",
   os: "win",
-  paramMap: { version: "entry.111", os: "entry.222" }
+  daysInstalled: 3,
+  attempts: 15,
+  successes: 12,
+  paramMap: { version: "entry.111", os: "entry.222", days: "entry.333", attempts: "entry.444", successes: "entry.555" }
 }));
-if (mappedUninstallUrl.searchParams.get("entry.111") !== "1.0.8" || mappedUninstallUrl.searchParams.get("entry.222") !== "win" || mappedUninstallUrl.searchParams.has("v")) {
+const mq = mappedUninstallUrl.searchParams;
+if (mq.get("entry.111") !== "1.0.8" || mq.get("entry.222") !== "win" || mq.get("entry.333") !== "3"
+  || mq.get("entry.444") !== "15" || mq.get("entry.555") !== "12") {
   throw new Error("Uninstall URL did not use the form entry param map");
 }
+for (const k of ["v", "os", "days", "attempts", "successes"]) {
+  if (mq.has(k)) throw new Error(`Mapped uninstall URL still has plain key ${k}`);
+}
+if (mq.get("usp") !== "pp_url") throw new Error("Uninstall URL missing usp=pp_url");
+// partial map: missing entries fall back to the plain keys
+const partialQ = new URL(context.testBuildUninstallURL({
+  baseUrl: "https://docs.google.com/forms/d/e/X/viewform?usp=send_form",
+  version: "1.0.8", os: "win", daysInstalled: 3, attempts: 15, successes: 12,
+  paramMap: { days: "entry.333" }
+})).searchParams;
+if (partialQ.get("entry.333") !== "3" || partialQ.get("attempts") !== "15" || partialQ.get("successes") !== "12"
+  || partialQ.get("v") !== "1.0.8" || partialQ.get("os") !== "win" || partialQ.get("usp") !== "pp_url") {
+  throw new Error("Partial param map did not fall back to plain keys");
+}
+// trimming removes the mapped keys, oldest-priority first, and stays within the limit
+const mappedLongBase = "https://docs.google.com/forms/d/e/X/viewform?pad=" + "a".repeat(960);
+const trimmedUrl = context.testBuildUninstallURL({
+  baseUrl: mappedLongBase, version: "1.0.8", os: "win", daysInstalled: 3, attempts: 15, successes: 12,
+  paramMap: { version: "entry.111", os: "entry.222", days: "entry.333", attempts: "entry.444", successes: "entry.555" }
+});
+if (trimmedUrl.length > 1023) throw new Error("Trimmed uninstall URL exceeds the limit");
+if (/entry\.(444|555)/.test(trimmedUrl)) throw new Error("Trimming did not drop the mapped attempts/successes keys");
 const manifestJson = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
 if (JSON.stringify(manifestJson.host_permissions) !== JSON.stringify(["https://*.fast.com/*", "https://*.nflxvideo.net/*"])
   || JSON.stringify(manifestJson.permissions) !== JSON.stringify(["alarms", "storage"])) {

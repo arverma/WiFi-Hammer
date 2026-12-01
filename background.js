@@ -165,7 +165,7 @@ function getUninstallParamMap() {
   return config?.UNINSTALL_PARAM_MAP || {};
 }
 
-// paramMap lets a Google Form receive values: its prefill keys are "entry.<id>", not "v"/"os".
+// paramMap lets a Google Form receive values: its prefill keys are "entry.<id>", not "v"/"os"/"days"/etc.
 function buildUninstallURL({ baseUrl, version, os, daysInstalled, attempts, successes, paramMap = getUninstallParamMap() }) {
   if (!baseUrl || typeof baseUrl !== "string") return "";
   const trimmed = baseUrl.trim();
@@ -175,18 +175,22 @@ function buildUninstallURL({ baseUrl, version, os, daysInstalled, attempts, succ
     const url = new URL(trimmed);
     const versionKey = paramMap?.version || "v";
     const osKey = paramMap?.os || "os";
+    const daysKey = paramMap?.days || "days";
+    const attemptsKey = paramMap?.attempts || "attempts";
+    const successesKey = paramMap?.successes || "successes";
+    url.searchParams.set("usp", "pp_url"); // marks a Google Forms prefilled link
     if (version) url.searchParams.set(versionKey, String(version).slice(0, 20));
     if (os) url.searchParams.set(osKey, String(os).slice(0, 20));
-    if (Number.isFinite(daysInstalled)) url.searchParams.set("days", String(Math.max(0, Math.floor(daysInstalled))));
-    if (Number.isFinite(attempts)) url.searchParams.set("attempts", String(Math.max(0, Math.floor(attempts))));
-    if (Number.isFinite(successes)) url.searchParams.set("successes", String(Math.max(0, Math.floor(successes))));
+    if (Number.isFinite(daysInstalled)) url.searchParams.set(daysKey, String(Math.max(0, Math.floor(daysInstalled))));
+    if (Number.isFinite(attempts)) url.searchParams.set(attemptsKey, String(Math.max(0, Math.floor(attempts))));
+    if (Number.isFinite(successes)) url.searchParams.set(successesKey, String(Math.max(0, Math.floor(successes))));
 
     let finalUrl = url.toString();
     if (finalUrl.length <= MAX_UNINSTALL_URL_LENGTH) {
       return finalUrl;
     }
 
-    const nonEssentialParams = ["attempts", "successes", "days", osKey, versionKey];
+    const nonEssentialParams = [attemptsKey, successesKey, daysKey, osKey, versionKey];
     for (const p of nonEssentialParams) {
       url.searchParams.delete(p);
       finalUrl = url.toString();
