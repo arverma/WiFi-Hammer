@@ -757,7 +757,10 @@ async function readMeasuredBody(type, response, chunkBytes, onBytes) {
   return total;
 }
 
-async function fetchFastConfig() {
+async function fetchFastConfig({
+  recoveryWindowMs = RECOVERY_WINDOW_MS,
+  retryDelayMs = RECOVERY_RETRY_DELAY_MS
+} = {}) {
   let token = null;
   try {
     const homeResponse = await fetchWithTimeout(FAST_HOME_URL, {
@@ -792,16 +795,22 @@ async function fetchFastConfig() {
     token,
     urlCount: 5
   });
-  try {
-    return await fetchJson(configUrl);
-  } catch (err) {
-    logBackgroundDiagnostic("fast_config_failed", { note: "Speed test endpoint unreachable" }, err);
-    const wrappedError = new Error("Couldn't reach the speed test — check your connection.");
-    const originalTag = getWakeErrorTag(err);
-    if (originalTag && Object.keys(originalTag).length > 0) {
-      tagWakeError(wrappedError, originalTag);
+  const deadline = Date.now() + recoveryWindowMs;
+  let attempts = 0;
+  while (true) {
+    attempts += 1;
+    try {
+      return await fetchJson(configUrl);
+    } catch (err) {
+      if (Date.now() + retryDelayMs >= deadline) {
+        logBackgroundDiagnostic("fast_config_failed", {
+          note: "Speed test endpoint unreachable",
+          attempts
+        }, err);
+        throw new Error("Couldn't reach the speed test — check your connection.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
-    throw wrappedError;
   }
 }
 
