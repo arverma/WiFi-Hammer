@@ -807,7 +807,12 @@ async function fetchFastConfig({
           note: "Speed test endpoint unreachable",
           attempts
         }, err);
-        throw new Error("Couldn't reach the speed test — check your connection.");
+        const wrappedError = new Error("Couldn't reach the speed test — check your connection.");
+        const originalTag = getWakeErrorTag(err);
+        if (originalTag && Object.keys(originalTag).length > 0) {
+          tagWakeError(wrappedError, originalTag);
+        }
+        throw wrappedError;
       }
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
