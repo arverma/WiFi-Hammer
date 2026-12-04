@@ -2,11 +2,13 @@
 
 A Chrome extension that wakes a stuck Wi‑Fi connection with one click, so you don't have to walk to the router and restart it. Built for sticky Airtel and Jio connections, and useful on any broadband.
 
+**Learn more:** [WiFi Hammer project page](https://arverma.dev/projects/wifi-hammer/) | [Install from Chrome Web Store](https://chromewebstore.google.com/detail/wifi-hammer-fix-airteljio/dbphaafiokokiaocpcnfakompafjoddj)
+
 ## How it works
 
 Stuck Wi‑Fi is usually an idle link, not a broken router. WiFi Hammer sends real traffic through the connection to wake it up, using Fast.com's test servers.
 
-| | Auto wake | Hammer Hard |
+| | Auto hammer | Hammer Hard |
 |---|---|---|
 | Trigger | A cheap check every 5 min to 6 hr (default 30 min), first run 1 min after enabling | You click it, then confirm with a second tap |
 | Traffic | One tiny Fast.com request; it hard-hammers only after two failed checks | A full speed test: up to 10 s down and 10 s up, up to 8 connections |
@@ -17,8 +19,8 @@ Stuck Wi‑Fi is usually an idle link, not a broken router. WiFi Hammer sends re
 ## Features
 
 - **Hammer Hard:** one big button, with a confirm step so it can't be hit by accident. Progress shows at the top while it runs.
-- **Auto wake:** checks the network on a schedule you choose and only runs the heavier wake after two consecutive unhealthy checks. It can be paused or resumed at any time and is on by default.
-- **Last 24 hours chart:** download and upload from auto wakes, kept for 24 hours.
+- **Auto hammer:** checks the network every 5 min to 6 hr (you choose) and only runs the heavier wake after two consecutive unhealthy checks. It can be paused or resumed at any time and is on by default.
+- **Last 24 hours chart:** download and upload from auto hammers, kept for 24 hours.
 - **Status line:** shows the time of the last wake (auto or Hammer Hard), or live progress while one is running. A failed wake shows its error.
 - **Why this works panel:** a short explanation, plus a Diagnostics view with a local log of recent events (last 50) for troubleshooting.
 - **Rating prompt:** after a few successful wakes, a small banner asks for a Chrome Web Store review. It can be dismissed for good.
@@ -57,3 +59,25 @@ The zip contains the popup, service worker, analytics and diagnostics scripts, i
 Fast.com's API is undocumented and may change. If it does, the extension shows the failure and records nothing made up. The watchdog uses only an already-permitted Fast.com request and does not add a host permission.
 
 This extension does not make your plan faster. It only wakes a stuck connection.
+
+## WiFi connected but no internet?
+
+If WiFi shows connected but pages will not load on Airtel, Jio, or any broadband, check the lights on your router first, restart it if needed, then try WiFi Hammer. For detailed step by step troubleshooting, see the guide at [arverma.dev/guides/wifi-connected-no-internet](https://arverma.dev/guides/wifi-connected-no-internet/).
+
+## Common questions
+
+**Does it make my internet faster?**
+No. WiFi Hammer only wakes a stuck connection. It does not speed up your plan or improve signal strength.
+
+**Does it use data?**
+Auto hammer uses tiny requests (a few kilobytes). Hammer Hard runs a full speed test and can use several megabytes depending on your connection speed. On a limited plan, use Hammer Hard sparingly.
+
+**Is it safe?**
+Yes. Host access is limited to fast.com and nflxvideo.net (Netflix's test servers). The extension has no access to other sites you visit.
+
+**What does it send to Google Analytics?**
+WiFi Hammer sends anonymous usage events (button presses, probe results, speeds in Mbps, extension version, parsed OS and Chrome version, a random device ID). It does not send URLs, IP addresses, SSIDs, or personal data. See the Privacy and permissions section above for full details.
+
+## About the author
+
+Built by [Aman Ranjan Verma](https://arverma.dev), senior data engineer. More projects at [arverma.dev](https://arverma.dev) and [@100pebhari](https://x.com/100pebhari) on X.
