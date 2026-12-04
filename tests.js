@@ -82,7 +82,7 @@ if (context.testCategorizeWakeError(new Error("Could not wake Wi‑Fi this time.
   assertEq(classify(new Error("Got no data back from the network.")), "no_data_received", "no_data_received");
   assertEq(classify(new Error("Could not wake Wi‑Fi this time.")), "other", "other fallback");
   assertEq(classify(new Error("Could not wake Wi‑Fi this time."), { attemptsExhausted: true }), "max_attempts_reached", "max_attempts_reached");
-  assertEq(classify(new Error("Couldn't reach the speed test"), { attemptsExhausted: true }), "speedtest_unreachable", "legacy wins over exhausted");
+  assertEq(classify(new Error("Couldn't reach the speed test"), { attemptsExhausted: true }), "max_attempts_reached", "max_attempts_reached wins over speedtest_unreachable");
 
   // http_error + status, via the real fetchWithTimeout
   context.fetch = async () => ({ ok: false, status: 503 });
@@ -104,21 +104,56 @@ if (context.testCategorizeWakeError(new Error("Could not wake Wi‑Fi this time.
   caller.abort();
   assertEq(classify(await pending), "aborted", "aborted");
 
-  // offline only after the legacy three
+  // offline navigator check runs before speedtest_unreachable
   context.navigator = { onLine: false };
   assertEq(classify(new TypeError("Failed to fetch")), "offline", "offline");
-  assertEq(classify(new Error("Couldn't reach the speed test")), "speedtest_unreachable", "legacy beats offline");
+  assertEq(classify(new Error("Couldn't reach the speed test")), "offline", "offline beats speedtest_unreachable");
   delete context.navigator;
 
-  // params: always set, "other" carries scrubbed name/msg, http_status only for http_error
-  const p1 = context.testBuildWakeFailureParams({ trigger: "manual", classified: { errorType: "http_error", httpStatus: 500 }, attemptCount: 3, timeToFailMs: 10 });
+  // params: always set, all types carry scrubbed name/msg, http_status only for http_error
+  const p1 = context.testBuildWakeFailureParams({ trigger: "manual", classified: { errorType: "http_error", httpStatus: 500 }, error: new Error("Network failed (500)."), attemptCount: 3, timeToFailMs: 10 });
   assertEq(p1.http_status, 500, "params http_status");
   assertEq(p1.attempt_count, 3, "params attempt_count");
-  assertEq(p1.error_msg, undefined, "no error_msg for specific type");
+  assertEq(p1.error_name, "Error", "error_name present for http_error");
+  if (!p1.error_msg || !p1.error_msg.includes("Network failed (500)")) throw new Error(`error_msg not set or incorrect: ${p1.error_msg}`);
   const p2 = context.testBuildWakeFailureParams({ trigger: "watchdog", classified: { errorType: "other" }, error: new Error("boom at https://a.b/c?token=zz from 192.168.1.5 via edge.nflxvideo.net"), attemptCount: 1 });
   assertEq(p2.error_name, "Error", "params error_name");
   if (/https?:|192\.168|token|nflxvideo/.test(p2.error_msg)) throw new Error(`error_msg not scrubbed: ${p2.error_msg}`);
   assertEq(context.testBuildWakeFailureParams({ trigger: "manual" }).error_type, "other", "error_type always set");
+
+  // Aggregate error classification: classify by most common underlying cause
+  const aggErr1 = new Error("All targets failed");
+  aggErr1.errors = [
+    new TypeError("Failed to fetch"),
+    new TypeError("Failed to fetch"),
+    new Error("timeout")
+  ];
+  assertEq(classify(aggErr1), "fetch_network_error", "aggregate classified by most common underlying");
+
+  // Aggregate error with http errors
+  context.fetch = async () => ({ ok: false, status: 500 });
+  const httpErr1 = await context.testFetchWithTimeout("https://x.example/", {}).catch((e) => e);
+  const httpErr2 = await context.testFetchWithTimeout("https://y.example/", {}).catch((e) => e);
+  const aggErr2 = new Error("All speed test targets failed");
+  aggErr2.errors = [httpErr1, httpErr2];
+  const agg2Class = context.testClassify(aggErr2);
+  assertEq(agg2Class.errorType, "http_error", "aggregate with http errors -> http_error");
+  assertEq(agg2Class.httpStatus, 500, "aggregate preserves http_status");
+
+  // speedtest_unreachable only when no specific cause matches
+  const genericSpeedtestErr = new Error("Couldn't reach the speed test — check your connection.");
+  assertEq(classify(genericSpeedtestErr), "speedtest_unreachable", "generic speedtest error -> speedtest_unreachable");
+  
+  // but specific errors win even if message mentions speed test
+  context.fetch = async () => ({ ok: false, status: 503 });
+  const taggedHttpErr = await context.testFetchWithTimeout("https://fast.com/", {}).catch((e) => e);
+  if (!taggedHttpErr.message.includes("503")) throw new Error("Expected 503 error");
+  assertEq(context.testClassify(taggedHttpErr).errorType, "http_error", "tagged http_error beats speedtest message");
+
+  // error_msg sanitization (max 100 chars, strip URLs/IPs)
+  const longErr = new Error("x".repeat(200));
+  const longParams = context.testBuildWakeFailureParams({ trigger: "manual", classified: { errorType: "other" }, error: longErr });
+  if (longParams.error_msg.length > 100) throw new Error(`error_msg not truncated: length ${longParams.error_msg.length}`);
 })().catch((error) => {
   console.error(error);
   process.exit(1);
@@ -134,8 +169,8 @@ if (!analytics.isUrlOrIp("https://fast.com/app.js") || !analytics.isUrlOrIp("htt
 if (analytics.isUrlOrIp("manual") || analytics.isUrlOrIp("timeout") || analytics.isUrlOrIp("1.0.5")) {
   throw new Error("isUrlOrIp falsely flagged valid event params");
 }
-if (JSON.parse(fs.readFileSync("manifest.json", "utf8")).version !== "1.0.8") {
-  throw new Error("Manifest version is not 1.0.8");
+if (JSON.parse(fs.readFileSync("manifest.json", "utf8")).version !== "1.0.9") {
+  throw new Error("Manifest version is not 1.0.9");
 }
 const popupCss = fs.readFileSync("popup.css", "utf8");
 if (!popupCss.includes("body.hammering:not(:hover)") || !popupCss.includes("body.hammering:not(:hover) .btn-speed-test[aria-busy=\"true\"] img")) {

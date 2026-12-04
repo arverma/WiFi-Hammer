@@ -103,10 +103,28 @@ function classifyWakeFailure(error, { attemptsExhausted = false } = {}) {
   const name = (error && typeof error === "object" && typeof error.name === "string") ? error.name : "";
   const tag = getWakeErrorTag(error);
 
+  // For aggregate errors, classify by the most common underlying cause
+  if (error && typeof error === "object" && Array.isArray(error.errors) && error.errors.length > 0) {
+    const classifications = error.errors.map((e) => classifyWakeFailure(e, { attemptsExhausted }));
+    const counts = {};
+    for (const c of classifications) {
+      const key = c.errorType;
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    let maxCount = 0;
+    let mostCommon = null;
+    for (const [errorType, count] of Object.entries(counts)) {
+      if (count > maxCount) {
+        maxCount = count;
+        mostCommon = classifications.find((c) => c.errorType === errorType);
+      }
+    }
+    if (mostCommon) return mostCommon;
+  }
+
   if (msg.includes("reach the network") || msg.includes("offline")) return { errorType: "no_network" };
   if (tag.kind === "aborted") return { errorType: "aborted" }; // aborted by a caller, not our timeout
   if (msg.includes("abort") || msg.includes("timeout") || msg.includes("timed out")) return { errorType: "timeout" };
-  if (msg.includes("speed test") || msg.includes("fast.com")) return { errorType: "speedtest_unreachable" };
 
   if (typeof navigator !== "undefined" && navigator.onLine === false) return { errorType: "offline" };
   if (tag.kind === "http_error") return { errorType: "http_error", httpStatus: tag.status };
@@ -120,6 +138,10 @@ function classifyWakeFailure(error, { attemptsExhausted = false } = {}) {
   if (msg.includes("already running")) return { errorType: "already_running" };
   if (msg.includes("no data back")) return { errorType: "no_data_received" };
   if (attemptsExhausted) return { errorType: "max_attempts_reached" };
+  
+  // Check for speedtest_unreachable last, after all specific checks
+  if (msg.includes("speed test") || msg.includes("fast.com")) return { errorType: "speedtest_unreachable" };
+  
   return { errorType: "other" };
 }
 
@@ -139,11 +161,12 @@ function buildWakeFailureParams({ trigger, classified, error, attemptCount, time
   if (errorType === "http_error" && Number.isFinite(classified.httpStatus)) {
     params.http_status = classified.httpStatus;
   }
-  if (errorType === "other") {
-    const rawName = error && typeof error === "object" && error.name ? error.name : typeof error;
-    params.error_name = scrubErrorText(rawName, 40) || "unknown";
-    params.error_msg = scrubErrorText(error instanceof Error ? error.message : error, 100) || "none";
-  }
+  
+  // Always include error_name and error_msg for all error types
+  const rawName = error && typeof error === "object" && error.name ? error.name : typeof error;
+  params.error_name = scrubErrorText(rawName, 40) || "unknown";
+  params.error_msg = scrubErrorText(error instanceof Error ? error.message : error, 100) || "none";
+  
   return params;
 }
 
@@ -773,7 +796,12 @@ async function fetchFastConfig() {
     return await fetchJson(configUrl);
   } catch (err) {
     logBackgroundDiagnostic("fast_config_failed", { note: "Speed test endpoint unreachable" }, err);
-    throw new Error("Couldn't reach the speed test — check your connection.");
+    const wrappedError = new Error("Couldn't reach the speed test — check your connection.");
+    const originalTag = getWakeErrorTag(err);
+    if (originalTag && Object.keys(originalTag).length > 0) {
+      tagWakeError(wrappedError, originalTag);
+    }
+    throw wrappedError;
   }
 }
 
