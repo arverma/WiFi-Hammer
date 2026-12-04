@@ -13,7 +13,7 @@ const context = {
       setUninstallURL: async () => {},
       getPlatformInfo: async () => ({ os: "mac" }),
       getBrowserInfo: async () => ({ browser: "Chrome", version: "131.0.6778.86" }),
-      getManifest: () => ({ version: "1.0.7" })
+      getManifest: () => ({ version: "1.0.8" })
     },
     alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } },
     storage: {
@@ -24,13 +24,29 @@ const context = {
   console,
   setTimeout,
   clearTimeout,
+  setImmediate,
+  clearImmediate,
+  Promise,
+  Date,
+  Number,
+  Math,
+  String,
+  Array,
+  Object,
   URL,
   URLSearchParams,
   AbortController,
   performance,
-  trackEvent: (name, params) => installationEvents.push({ name, params })
+  WeakMap,
+  Map,
+  Set,
+  Error,
+  TypeError,
+  DOMException,
+  trackEvent: (name, params) => installationEvents.push({ name, params }),
+  fetch: null  // Will be set by tests
 };
-vm.runInNewContext(`${source}\nthis.testPrune = pruneHistory; this.testFrequency = normalizeFrequency; this.testRange = rangeUrl; this.testHistoryKeys = { wake: WAKE_HISTORY_KEY, real: REAL_TEST_HISTORY_KEY }; this.testReadMeasuredBody = readMeasuredBody; this.testCategorizeWakeError = categorizeWakeError; this.testBuildUninstallURL = buildUninstallURL; this.testSyncUninstallURL = syncUninstallURL; this.testHandleInstalled = handleInstalled; this.testProbeNetwork = probeNetwork; this.testFetchFastConfig = fetchFastConfig; this.testShouldTriggerWatchdogHammer = shouldTriggerWatchdogHammer; this.testInstallKeys = { date: INSTALL_DATE_KEY, attempts: WAKE_ATTEMPTS_KEY, successes: WAKE_SUCCESSES_KEY };`, context);
+vm.runInNewContext(`${source}\nthis.testPrune = pruneHistory; this.testFrequency = normalizeFrequency; this.testRange = rangeUrl; this.testHistoryKeys = { wake: WAKE_HISTORY_KEY, real: REAL_TEST_HISTORY_KEY }; this.testReadMeasuredBody = readMeasuredBody; this.testCategorizeWakeError = categorizeWakeError; this.testClassify = classifyWakeFailure; this.testBuildWakeFailureParams = buildWakeFailureParams; this.testFetchWithTimeout = fetchWithTimeout; this.testScrub = scrubErrorText; this.testBuildUninstallURL = buildUninstallURL; this.testSyncUninstallURL = syncUninstallURL; this.testHandleInstalled = handleInstalled; this.testProbeNetwork = probeNetwork; this.testFetchFastConfig = fetchFastConfig; this.testTagWakeError = tagWakeError; this.testGetWakeErrorTag = getWakeErrorTag; this.testShouldTriggerWatchdogHammer = shouldTriggerWatchdogHammer; this.testInstallKeys = { date: INSTALL_DATE_KEY, attempts: WAKE_ATTEMPTS_KEY, successes: WAKE_SUCCESSES_KEY };`, context);
 
 context.testHandleInstalled({ reason: "install" });
 context.testHandleInstalled({ reason: "update", previousVersion: "1.0.5" });
@@ -55,8 +71,8 @@ if (context.testHistoryKeys.wake !== "wakeHistory" || context.testHistoryKeys.re
   throw new Error("History keys are not separated");
 }
 
-if (context.testCategorizeWakeError(new Error("A wake-up is already running.")) !== "other") {
-  throw new Error("Error categorization failed for other");
+if (context.testCategorizeWakeError(new Error("A wake-up is already running.")) !== "already_running") {
+  throw new Error("Error categorization failed for already_running");
 }
 if (context.testCategorizeWakeError(new Error("Could not reach the network.")) !== "no_network") {
   throw new Error("Error categorization failed for no_network");
@@ -71,6 +87,94 @@ if (context.testCategorizeWakeError(new Error("Could not wake Wi‑Fi this time.
   throw new Error("Error categorization failed for other");
 }
 
+// --- wake_failure error_type classification ---
+(async () => {
+  const assertEq = (actual, expected, label) => {
+    if (actual !== expected) throw new Error(`wake_failure ${label}: expected ${expected}, got ${actual}`);
+  };
+  const classify = (e, o) => context.testClassify(e, o).errorType;
+  assertEq(classify(new TypeError("Failed to fetch")), "fetch_network_error", "fetch_network_error");
+  assertEq(classify(new Error("net::ERR_CERT_AUTHORITY_INVALID")), "dns_or_tls_error", "dns_or_tls_error");
+  assertEq(classify(new Error("Got no data back from the network.")), "no_data_received", "no_data_received");
+  assertEq(classify(new Error("Could not wake Wi‑Fi this time.")), "other", "other fallback");
+  assertEq(classify(new Error("Could not wake Wi‑Fi this time."), { attemptsExhausted: true }), "max_attempts_reached", "max_attempts_reached");
+  assertEq(classify(new Error("Couldn't reach the speed test"), { attemptsExhausted: true }), "max_attempts_reached", "max_attempts_reached wins over speedtest_unreachable");
+
+  // http_error + status, via the real fetchWithTimeout
+  context.fetch = async () => ({ ok: false, status: 503 });
+  const httpErr = await context.testFetchWithTimeout("https://x.example/", {}).catch((e) => e);
+  assertEq(httpErr.message, "Network failed (503).", "http message unchanged");
+  const httpClass = context.testClassify(httpErr);
+  assertEq(httpClass.errorType, "http_error", "http_error");
+  assertEq(httpClass.httpStatus, 503, "http_status");
+
+  // our own timeout stays "timeout"; a caller abort becomes "aborted"
+  const abortingFetch = (_u, o) => new Promise((_, reject) => {
+    o.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+  });
+  context.fetch = abortingFetch;
+  const timeoutErr = await context.testFetchWithTimeout("https://x.example/", {}, 5).catch((e) => e);
+  assertEq(classify(timeoutErr), "timeout", "timeout");
+  const caller = new AbortController();
+  const pending = context.testFetchWithTimeout("https://x.example/", { signal: caller.signal }, 5000).catch((e) => e);
+  caller.abort();
+  assertEq(classify(await pending), "aborted", "aborted");
+
+  // offline navigator check runs before speedtest_unreachable
+  context.navigator = { onLine: false };
+  assertEq(classify(new TypeError("Failed to fetch")), "offline", "offline");
+  assertEq(classify(new Error("Couldn't reach the speed test")), "offline", "offline beats speedtest_unreachable");
+  delete context.navigator;
+
+  // params: always set, all types carry scrubbed name/msg, http_status only for http_error
+  const p1 = context.testBuildWakeFailureParams({ trigger: "manual", classified: { errorType: "http_error", httpStatus: 500 }, error: new Error("Network failed (500)."), attemptCount: 3, timeToFailMs: 10 });
+  assertEq(p1.http_status, 500, "params http_status");
+  assertEq(p1.attempt_count, 3, "params attempt_count");
+  assertEq(p1.error_name, "Error", "error_name present for http_error");
+  if (!p1.error_msg || !p1.error_msg.includes("Network failed (500)")) throw new Error(`error_msg not set or incorrect: ${p1.error_msg}`);
+  const p2 = context.testBuildWakeFailureParams({ trigger: "watchdog", classified: { errorType: "other" }, error: new Error("boom at https://a.b/c?token=zz from 192.168.1.5 via edge.nflxvideo.net"), attemptCount: 1 });
+  assertEq(p2.error_name, "Error", "params error_name");
+  if (/https?:|192\.168|token|nflxvideo/.test(p2.error_msg)) throw new Error(`error_msg not scrubbed: ${p2.error_msg}`);
+  assertEq(context.testBuildWakeFailureParams({ trigger: "manual" }).error_type, "other", "error_type always set");
+
+  // Aggregate error classification: classify by most common underlying cause
+  const aggErr1 = new Error("All targets failed");
+  aggErr1.errors = [
+    new TypeError("Failed to fetch"),
+    new TypeError("Failed to fetch"),
+    new Error("timeout")
+  ];
+  assertEq(classify(aggErr1), "fetch_network_error", "aggregate classified by most common underlying");
+
+  // Aggregate error with http errors
+  context.fetch = async () => ({ ok: false, status: 500 });
+  const httpErr1 = await context.testFetchWithTimeout("https://x.example/", {}).catch((e) => e);
+  const httpErr2 = await context.testFetchWithTimeout("https://y.example/", {}).catch((e) => e);
+  const aggErr2 = new Error("All speed test targets failed");
+  aggErr2.errors = [httpErr1, httpErr2];
+  const agg2Class = context.testClassify(aggErr2);
+  assertEq(agg2Class.errorType, "http_error", "aggregate with http errors -> http_error");
+  assertEq(agg2Class.httpStatus, 500, "aggregate preserves http_status");
+
+  // speedtest_unreachable only when no specific cause matches
+  const genericSpeedtestErr = new Error("Couldn't reach the speed test — check your connection.");
+  assertEq(classify(genericSpeedtestErr), "speedtest_unreachable", "generic speedtest error -> speedtest_unreachable");
+  
+  // but specific errors win even if message mentions speed test
+  context.fetch = async () => ({ ok: false, status: 503 });
+  const taggedHttpErr = await context.testFetchWithTimeout("https://fast.com/", {}).catch((e) => e);
+  if (!taggedHttpErr.message.includes("503")) throw new Error("Expected 503 error");
+  assertEq(context.testClassify(taggedHttpErr).errorType, "http_error", "tagged http_error beats speedtest message");
+
+  // error_msg sanitization (max 100 chars, strip URLs/IPs)
+  const longErr = new Error("x".repeat(200));
+  const longParams = context.testBuildWakeFailureParams({ trigger: "manual", classified: { errorType: "other" }, error: longErr });
+  if (longParams.error_msg.length > 100) throw new Error(`error_msg not truncated: length ${longParams.error_msg.length}`);
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+
 const analytics = require("./analytics.js");
 if (analytics.EVENT_PARAMS_DEFAULTS.engagement_time_msec !== 100) {
   throw new Error("Analytics engagement default is not 100ms");
@@ -81,8 +185,8 @@ if (!analytics.isUrlOrIp("https://fast.com/app.js") || !analytics.isUrlOrIp("htt
 if (analytics.isUrlOrIp("manual") || analytics.isUrlOrIp("timeout") || analytics.isUrlOrIp("1.0.5")) {
   throw new Error("isUrlOrIp falsely flagged valid event params");
 }
-if (JSON.parse(fs.readFileSync("manifest.json", "utf8")).version !== "1.0.7") {
-  throw new Error("Manifest version is not 1.0.7");
+if (JSON.parse(fs.readFileSync("manifest.json", "utf8")).version !== "1.0.9") {
+  throw new Error("Manifest version is not 1.0.9");
 }
 const popupCss = fs.readFileSync("popup.css", "utf8");
 if (!popupCss.includes("body.hammering:not(:hover)") || !popupCss.includes("body.hammering:not(:hover) .btn-speed-test[aria-busy=\"true\"] img")) {
@@ -103,14 +207,55 @@ if (sanitized.trigger !== "manual" || sanitized.leak_url || sanitized.leak_ip ||
 
 const testUninstallUrl = context.testBuildUninstallURL({
   baseUrl: "https://forms.gle/eXVFdDdEfMxhKnqp6",
-  version: "1.0.7",
+  version: "1.0.8",
   os: "mac",
   daysInstalled: 3,
   attempts: 15,
   successes: 12
 });
+const mappedUninstallUrl = new URL(context.testBuildUninstallURL({
+  baseUrl: "https://docs.google.com/forms/d/e/X/viewform",
+  version: "1.0.8",
+  os: "win",
+  daysInstalled: 3,
+  attempts: 15,
+  successes: 12,
+  paramMap: { version: "entry.111", os: "entry.222", days: "entry.333", attempts: "entry.444", successes: "entry.555" }
+}));
+const mq = mappedUninstallUrl.searchParams;
+if (mq.get("entry.111") !== "1.0.8" || mq.get("entry.222") !== "win" || mq.get("entry.333") !== "3"
+  || mq.get("entry.444") !== "15" || mq.get("entry.555") !== "12") {
+  throw new Error("Uninstall URL did not use the form entry param map");
+}
+for (const k of ["v", "os", "days", "attempts", "successes"]) {
+  if (mq.has(k)) throw new Error(`Mapped uninstall URL still has plain key ${k}`);
+}
+if (mq.get("usp") !== "pp_url") throw new Error("Uninstall URL missing usp=pp_url");
+// partial map: missing entries fall back to the plain keys
+const partialQ = new URL(context.testBuildUninstallURL({
+  baseUrl: "https://docs.google.com/forms/d/e/X/viewform?usp=send_form",
+  version: "1.0.8", os: "win", daysInstalled: 3, attempts: 15, successes: 12,
+  paramMap: { days: "entry.333" }
+})).searchParams;
+if (partialQ.get("entry.333") !== "3" || partialQ.get("attempts") !== "15" || partialQ.get("successes") !== "12"
+  || partialQ.get("v") !== "1.0.8" || partialQ.get("os") !== "win" || partialQ.get("usp") !== "pp_url") {
+  throw new Error("Partial param map did not fall back to plain keys");
+}
+// trimming removes the mapped keys, oldest-priority first, and stays within the limit
+const mappedLongBase = "https://docs.google.com/forms/d/e/X/viewform?pad=" + "a".repeat(960);
+const trimmedUrl = context.testBuildUninstallURL({
+  baseUrl: mappedLongBase, version: "1.0.8", os: "win", daysInstalled: 3, attempts: 15, successes: 12,
+  paramMap: { version: "entry.111", os: "entry.222", days: "entry.333", attempts: "entry.444", successes: "entry.555" }
+});
+if (trimmedUrl.length > 1023) throw new Error("Trimmed uninstall URL exceeds the limit");
+if (/entry\.(444|555)/.test(trimmedUrl)) throw new Error("Trimming did not drop the mapped attempts/successes keys");
+const manifestJson = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+if (JSON.stringify(manifestJson.host_permissions) !== JSON.stringify(["https://*.fast.com/*", "https://*.nflxvideo.net/*"])
+  || JSON.stringify(manifestJson.permissions) !== JSON.stringify(["alarms", "storage"])) {
+  throw new Error("Manifest permissions changed unexpectedly");
+}
 const parsedUninstallUrl = new URL(testUninstallUrl);
-if (parsedUninstallUrl.searchParams.get("v") !== "1.0.7") throw new Error("Uninstall URL version param mismatch");
+if (parsedUninstallUrl.searchParams.get("v") !== "1.0.8") throw new Error("Uninstall URL version param mismatch");
 if (parsedUninstallUrl.searchParams.get("os") !== "mac") throw new Error("Uninstall URL os param mismatch");
 if (parsedUninstallUrl.searchParams.get("days") !== "3") throw new Error("Uninstall URL days param mismatch");
 if (parsedUninstallUrl.searchParams.get("attempts") !== "15") throw new Error("Uninstall URL attempts param mismatch");
@@ -222,7 +367,8 @@ async function assertAnalyticsStorageAndSend() {
       },
       runtime: {
         getPlatformInfo: async () => ({ os: "mac" }),
-        getBrowserInfo: async () => ({ browser: "Chrome", version: "131.0.6778.86" })
+        getBrowserInfo: async () => ({ browser: "Chrome", version: "131.0.6778.86" }),
+        getManifest: () => ({ version: "1.0.8" })
       }
     },
     crypto: {
@@ -299,6 +445,61 @@ async function assertAnalyticsStorageAndSend() {
   }
 
   if (mockContext.fetch === undefined || !capturedPayload) throw new Error("Analytics request was not captured");
+
+  // app_version on every event and not overridable by callers
+  if (event.params.app_version !== "1.0.8") throw new Error("app_version missing from event params");
+  await mockContext.WiFiHammerAnalytics.trackEvent("hammer_clicked", { app_version: "spoofed" });
+  if (capturedPayload.events[0].params.app_version !== "1.0.8") throw new Error("app_version was overridable");
+
+  // --- offline queue ---
+  await new Promise((resolve) => setTimeout(resolve, 20)); // let fire-and-forget flushes settle
+  const A = mockContext.WiFiHammerAnalytics;
+  const sends = [];
+  mockContext.fetch = async (_u, opts) => { sends.push(JSON.parse(opts.body)); return { ok: true }; };
+  store.ga_event_queue = [];
+
+  // offline + opted in: queued, nothing sent; not opted in: dropped
+  mockContext.navigator.onLine = false;
+  await A.trackEvent("wake_failure", { error_type: "offline" }, { queueIfOffline: true });
+  await A.trackEvent("popup_opened");
+  if (sends.length !== 0) throw new Error("Event was sent while offline");
+  if (store.ga_event_queue.length !== 1 || store.ga_event_queue[0].name !== "wake_failure") {
+    throw new Error("Only the opted-in event should be queued while offline");
+  }
+  if (store.ga_event_queue[0].params.app_version !== "1.0.8") throw new Error("Queued event lost app_version");
+
+  // online but GA unreachable (Wi-Fi up, internet down): queued
+  mockContext.navigator.onLine = true;
+  mockContext.fetch = async () => { throw new TypeError("Failed to fetch"); };
+  await A.trackEvent("wake_failure", { error_type: "http_error" }, { queueIfOffline: true });
+  if (store.ga_event_queue.length !== 2) throw new Error("Event was not queued after a GA network failure");
+  if ((await A.flushEventQueue()) !== 0 || store.ga_event_queue.length !== 2) {
+    throw new Error("Failed flush must keep queued events");
+  }
+
+  // back online: flush oldest-first with backdated timestamps, queue cleared
+  mockContext.fetch = async (_u, opts) => { sends.push(JSON.parse(opts.body)); return { ok: true }; };
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const flushed = await A.flushEventQueue();
+  if (flushed !== 2) throw new Error(`Flush did not send both queued events (sent ${flushed}, queue ${JSON.stringify(store.ga_event_queue).slice(0,200)})`);
+  if (store.ga_event_queue.length !== 0) throw new Error("Queue not cleared after flush");
+  if (sends[0].events[0].params.error_type !== "offline" || sends[1].events[0].params.error_type !== "http_error") {
+    throw new Error("Queued events were not flushed oldest-first");
+  }
+  if (!Number.isFinite(sends[0].timestamp_micros)) throw new Error("Queued event missing timestamp_micros");
+
+  // cap and expiry
+  store.ga_event_queue = [];
+  mockContext.navigator.onLine = false;
+  for (let i = 0; i < 25; i++) await A.trackEvent("wake_failure", { attempt_count: i }, { queueIfOffline: true });
+  if (store.ga_event_queue.length !== 20 || store.ga_event_queue[0].params.attempt_count !== 5) {
+    throw new Error("Queue cap of 20 (drop oldest) not enforced");
+  }
+  mockContext.navigator.onLine = true;
+  store.ga_event_queue = [{ id: "old", name: "wake_failure", params: {}, ts: Date.now() - 49 * 60 * 60 * 1000 }];
+  sends.length = 0;
+  await A.flushEventQueue();
+  if (sends.length !== 0) throw new Error("Expired queued event was sent");
 }
 
 async function assertWatchdogProbe() {
@@ -349,7 +550,7 @@ async function assertUninstallURLSync() {
         onMessage: { addListener() {} },
         setUninstallURL: async (u) => { setUninstallURLCalledWith = u; },
         getPlatformInfo: async () => ({ os: "mac" }),
-        getManifest: () => ({ version: "1.0.7" })
+        getManifest: () => ({ version: "1.0.8" })
       },
       alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } }
     },
@@ -377,7 +578,7 @@ async function assertUninstallURLSync() {
     throw new Error("setUninstallURL was not called with the configured URL");
   }
   const u1 = new URL(setUninstallURLCalledWith);
-  if (u1.searchParams.get("v") !== "1.0.7") throw new Error("Version mismatch in setUninstallURL");
+  if (u1.searchParams.get("v") !== "1.0.8") throw new Error("Version mismatch in setUninstallURL");
   if (u1.searchParams.get("attempts") !== "0") throw new Error("Initial attempts should be 0");
   if (u1.searchParams.get("successes") !== "0") throw new Error("Initial successes should be 0");
 
@@ -445,23 +646,120 @@ Promise.all([
 
 // Regression: connection drops while the router wakes, then returns. fetchFastConfig
 // must ride it out instead of failing on the first unreachable attempt.
+// Create a separate VM context with fake timers to avoid real delays.
 (async () => {
+  const fakeTimeState = { value: Date.now(), retryDelaysOnly: false };
+  
+  const fakeTimerContext = {
+    ...context,
+    setTimeout: (fn, ms) => {
+      // Only advance time for small delays (retry delays), not for REQUEST_TIMEOUT_MS
+      if (ms < 1000) {
+        fakeTimeState.value += ms;
+      }
+      // Use setImmediate to make it async but immediate
+      return setImmediate(fn);
+    },
+    clearTimeout: clearImmediate,
+    Date: {
+      ...Date,
+      now: () => fakeTimeState.value
+    }
+  };
+  
+  // Load background.js with fake timers
+  vm.runInNewContext(`${source}\nthis.testFetchFastConfig = fetchFastConfig;`, fakeTimerContext);
+  
   let configCalls = 0;
-  context.fetch = async (url) => {
+  fakeTimerContext.fetch = async (url) => {
     const u = String(url);
     if (!u.includes("api.fast.com")) throw new Error("offline");
     configCalls += 1;
     if (configCalls < 4) throw new Error("offline");
     return { ok: true, json: async () => ({ targets: [{ url: "https://x/speedtest" }] }) };
   };
-  const config = await context.testFetchFastConfig({ recoveryWindowMs: 5000, retryDelayMs: 1 });
+  const config = await fakeTimerContext.testFetchFastConfig({ recoveryWindowMs: 5000, retryDelayMs: 1 });
   if (configCalls !== 4 || config.targets.length !== 1) throw new Error("fetchFastConfig did not retry until recovery");
 
-  context.fetch = async () => { throw new Error("offline"); };
+  // Test failure after window
+  fakeTimeState.value = Date.now();
+  fakeTimerContext.fetch = async () => { throw new Error("offline"); };
   let failed = false;
-  try { await context.testFetchFastConfig({ recoveryWindowMs: 20, retryDelayMs: 5 }); } catch (e) {
+  try { await fakeTimerContext.testFetchFastConfig({ recoveryWindowMs: 20, retryDelayMs: 5 }); } catch (e) {
     failed = /speed test/.test(e.message);
   }
   if (!failed) throw new Error("fetchFastConfig should fail after the recovery window");
+  
   console.log("recovery-retry tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });
+
+// Test fetchFastConfig with NO options (defaults) to verify RECOVERY_WINDOW_MS/RECOVERY_RETRY_DELAY_MS resolve
+(async () => {
+  const fakeTimeState = { value: Date.now() };
+  
+  const fakeTimerContext = {
+    ...context,
+    setTimeout: (fn, ms) => {
+      if (ms < 1000) {
+        fakeTimeState.value += ms;
+      }
+      return setImmediate(fn);
+    },
+    clearTimeout: clearImmediate,
+    Date: {
+      ...Date,
+      now: () => fakeTimeState.value
+    }
+  };
+  
+  vm.runInNewContext(`${source}\nthis.testFetchFastConfig = fetchFastConfig;`, fakeTimerContext);
+  
+  let configCalls = 0;
+  fakeTimerContext.fetch = async (url) => {
+    const u = String(url);
+    if (!u.includes("api.fast.com")) throw new Error("offline");
+    configCalls += 1;
+    if (configCalls < 4) throw new Error("offline");
+    return { ok: true, json: async () => ({ targets: [{ url: "https://x/speedtest" }] }) };
+  };
+  
+  // Call with NO options - should use RECOVERY_WINDOW_MS and RECOVERY_RETRY_DELAY_MS defaults
+  const config = await fakeTimerContext.testFetchFastConfig();
+  if (configCalls !== 4 || config.targets.length !== 1) {
+    throw new Error(`fetchFastConfig defaults test failed: configCalls=${configCalls}`);
+  }
+  
+  console.log("recovery defaults test passed");
+})().catch((e) => { console.error(e); process.exit(1); });
+
+// Verify: error wrapped after retry window preserves underlying http error classification
+// This test simulates what happens in fetchFastConfig when retries are exhausted
+(async function testRetryWindowErrorClassification() {
+  // Use fetchWithTimeout to create a real http_error with proper tags
+  context.fetch = async () => ({ ok: false, status: 503 });
+  const mockHttpError = await context.testFetchWithTimeout("https://api.fast.com/test", {}).catch(e => e);
+  
+  // Verify the original error is tagged correctly
+  const origClass = context.testClassify(mockHttpError);
+  if (origClass.errorType !== "http_error" || origClass.httpStatus !== 503) {
+    throw new Error(`Original error not tagged correctly: ${origClass.errorType}/${origClass.httpStatus}`);
+  }
+  
+  // Now simulate the wrapping that happens in fetchFastConfig's retry loop
+  const wrappedError = new Error("Couldn't reach the speed test — check your connection.");
+  const originalTag = context.testGetWakeErrorTag(mockHttpError);
+  if (originalTag && Object.keys(originalTag).length > 0) {
+    context.testTagWakeError(wrappedError, originalTag);
+  }
+  
+  // Classification should detect http_error, not speedtest_unreachable
+  const classification = context.testClassify(wrappedError);
+  if (classification.errorType === "speedtest_unreachable") {
+    throw new Error("Post-retry http error should not be classified as speedtest_unreachable");
+  }
+  if (classification.errorType !== "http_error" || classification.httpStatus !== 503) {
+    throw new Error(`Expected http_error/503, got ${classification.errorType}/${classification.httpStatus}`);
+  }
+  
+  console.log("recovery error classification test passed");
+})().catch(e => { console.error(e); process.exit(1); });

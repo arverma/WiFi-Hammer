@@ -1,6 +1,6 @@
 {
   "name": "wifihammer",
-  "version": "1.0.5",
+  "version": "1.0.9",
   "private": true,
   "description": "One-click wake for stuck Wi-Fi: Chrome extension (MV3).",
   "main": "background.js",

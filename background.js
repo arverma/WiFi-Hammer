@@ -33,7 +33,13 @@ const DOWNLOAD_CHUNK_BYTES = 26_214_400;
 const UPLOAD_CHUNK_BYTES = 2_621_440;
 const PROBE_DOWNLOAD_BYTES = 128_000;
 const PROBE_UPLOAD_BYTES = 64_000;
+const MAX_TARGET_ATTEMPTS = 3;
 let measurementInFlight = false;
+// Per-run context so wake_failure can report how far the wake got. Only one
+// run can be in flight (measurementInFlight), so module state is safe.
+const wakeRun = { attempts: 0, exhausted: false };
+// Out-of-band tags on thrown errors; keeps every user-visible message unchanged.
+const wakeErrorTags = new WeakMap();
 
 if (typeof importScripts === "function") {
   try {
@@ -43,10 +49,24 @@ if (typeof importScripts === "function") {
   }
 }
 
-function sendAnalyticsEvent(name, params) {
+function sendAnalyticsEvent(name, params, options) {
   if (typeof trackEvent === "function") {
-    void trackEvent(name, params);
+    void trackEvent(name, params, options);
   }
+}
+
+function flushQueuedAnalytics() {
+  if (typeof flushEventQueue === "function") {
+    void flushEventQueue();
+  }
+}
+
+// wake_failure is the event that most often happens while the internet is down,
+// so it is the only one queued for a later resend.
+const QUEUED_EVENT_OPTIONS = { queueIfOffline: true };
+
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("online", flushQueuedAnalytics);
 }
 
 function logBackgroundDiagnostic(event, details = null, error = null) {
@@ -55,12 +75,103 @@ function logBackgroundDiagnostic(event, details = null, error = null) {
   }
 }
 
-function categorizeWakeError(error) {
+function tagWakeError(error, tag) {
+  if (error !== null && typeof error === "object") {
+    wakeErrorTags.set(error, { ...wakeErrorTags.get(error), ...tag });
+  }
+  return error;
+}
+
+function getWakeErrorTag(error) {
+  return (error !== null && typeof error === "object" && wakeErrorTags.get(error)) || {};
+}
+
+// Strips anything that could identify a user or network before it goes to GA.
+function scrubErrorText(value, maxLength) {
+  return String(value ?? "")
+    .replace(/\?\S*/g, "")
+    .replace(/https?:\/\/\S*/gi, "[url]")
+    .replace(/[^\s@]+@[^\s@]+/g, "[email]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip]")
+    .replace(/\b(?:[0-9a-f]{0,4}:){2,}[0-9a-f]{0,4}\b/gi, "[ip]")
+    .replace(/\b[\w-]*(?:fast\.com|netflix|nflxvideo)[\w.-]*/gi, "[host]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+// Returns { errorType, httpStatus? }. First three groups are the legacy values
+// and keep their original match rules; everything after only splits what used to be "other".
+function classifyWakeFailure(error, { attemptsExhausted = false } = {}) {
   const msg = (error instanceof Error ? error.message : String(error || "")).toLowerCase();
-  if (msg.includes("reach the network") || msg.includes("offline")) return "no_network";
-  if (msg.includes("abort") || msg.includes("timeout") || msg.includes("timed out")) return "timeout";
-  if (msg.includes("speed test") || msg.includes("fast.com")) return "speedtest_unreachable";
-  return "other";
+  const name = (error && typeof error === "object" && typeof error.name === "string") ? error.name : "";
+  const tag = getWakeErrorTag(error);
+
+  // For aggregate errors, classify by the most common underlying cause
+  if (error && typeof error === "object" && Array.isArray(error.errors) && error.errors.length > 0) {
+    const classifications = error.errors.map((e) => classifyWakeFailure(e, { attemptsExhausted }));
+    const counts = {};
+    for (const c of classifications) {
+      const key = c.errorType;
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    let maxCount = 0;
+    let mostCommon = null;
+    for (const [errorType, count] of Object.entries(counts)) {
+      if (count > maxCount) {
+        maxCount = count;
+        mostCommon = classifications.find((c) => c.errorType === errorType);
+      }
+    }
+    if (mostCommon) return mostCommon;
+  }
+
+  if (msg.includes("reach the network") || msg.includes("offline")) return { errorType: "no_network" };
+  if (tag.kind === "aborted") return { errorType: "aborted" }; // aborted by a caller, not our timeout
+  if (msg.includes("abort") || msg.includes("timeout") || msg.includes("timed out")) return { errorType: "timeout" };
+
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return { errorType: "offline" };
+  if (tag.kind === "http_error") return { errorType: "http_error", httpStatus: tag.status };
+  if (tag.kind === "captive_portal") return { errorType: "captive_portal" };
+  if (/err_name_not_resolved|err_cert|err_ssl|ssl|tls|certificate|\bdns\b|getaddrinfo/.test(msg)) {
+    return { errorType: "dns_or_tls_error" };
+  }
+  if (name === "TypeError" || /failed to fetch|networkerror|load failed|network error/.test(msg)) {
+    return { errorType: "fetch_network_error" };
+  }
+  if (msg.includes("already running")) return { errorType: "already_running" };
+  if (msg.includes("no data back")) return { errorType: "no_data_received" };
+  if (attemptsExhausted) return { errorType: "max_attempts_reached" };
+  
+  // Check for speedtest_unreachable last, after all specific checks
+  if (msg.includes("speed test") || msg.includes("fast.com")) return { errorType: "speedtest_unreachable" };
+  
+  return { errorType: "other" };
+}
+
+function categorizeWakeError(error) {
+  return classifyWakeFailure(error).errorType;
+}
+
+// Single place that shapes wake_failure params, so error_type is always set.
+function buildWakeFailureParams({ trigger, classified, error, attemptCount, timeToFailMs }) {
+  const errorType = classified?.errorType || "other";
+  const params = {
+    trigger,
+    error_type: errorType,
+    attempt_count: Number.isFinite(attemptCount) ? attemptCount : 0
+  };
+  if (Number.isFinite(timeToFailMs)) params.time_to_fail_ms = timeToFailMs;
+  if (errorType === "http_error" && Number.isFinite(classified.httpStatus)) {
+    params.http_status = classified.httpStatus;
+  }
+  
+  // Always include error_name and error_msg for all error types
+  const rawName = error && typeof error === "object" && error.name ? error.name : typeof error;
+  params.error_name = scrubErrorText(rawName, 40) || "unknown";
+  params.error_msg = scrubErrorText(error instanceof Error ? error.message : error, 100) || "none";
+  
+  return params;
 }
 
 function getUninstallConfigUrl() {
@@ -72,25 +183,41 @@ function getUninstallConfigUrl() {
   return config?.UNINSTALL_URL || config?.FEEDBACK_FORM_URL || "";
 }
 
-function buildUninstallURL({ baseUrl, version, os, daysInstalled, attempts, successes }) {
+function getUninstallParamMap() {
+  const config = (typeof self !== "undefined" && self.ANALYTICS_CONFIG)
+    ? self.ANALYTICS_CONFIG
+    : (typeof globalThis !== "undefined" && globalThis.ANALYTICS_CONFIG)
+      ? globalThis.ANALYTICS_CONFIG
+      : null;
+  return config?.UNINSTALL_PARAM_MAP || {};
+}
+
+// paramMap lets a Google Form receive values: its prefill keys are "entry.<id>", not "v"/"os"/"days"/etc.
+function buildUninstallURL({ baseUrl, version, os, daysInstalled, attempts, successes, paramMap = getUninstallParamMap() }) {
   if (!baseUrl || typeof baseUrl !== "string") return "";
   const trimmed = baseUrl.trim();
   if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return "";
 
   try {
     const url = new URL(trimmed);
-    if (version) url.searchParams.set("v", String(version).slice(0, 20));
-    if (os) url.searchParams.set("os", String(os).slice(0, 20));
-    if (Number.isFinite(daysInstalled)) url.searchParams.set("days", String(Math.max(0, Math.floor(daysInstalled))));
-    if (Number.isFinite(attempts)) url.searchParams.set("attempts", String(Math.max(0, Math.floor(attempts))));
-    if (Number.isFinite(successes)) url.searchParams.set("successes", String(Math.max(0, Math.floor(successes))));
+    const versionKey = paramMap?.version || "v";
+    const osKey = paramMap?.os || "os";
+    const daysKey = paramMap?.days || "days";
+    const attemptsKey = paramMap?.attempts || "attempts";
+    const successesKey = paramMap?.successes || "successes";
+    url.searchParams.set("usp", "pp_url"); // marks a Google Forms prefilled link
+    if (version) url.searchParams.set(versionKey, String(version).slice(0, 20));
+    if (os) url.searchParams.set(osKey, String(os).slice(0, 20));
+    if (Number.isFinite(daysInstalled)) url.searchParams.set(daysKey, String(Math.max(0, Math.floor(daysInstalled))));
+    if (Number.isFinite(attempts)) url.searchParams.set(attemptsKey, String(Math.max(0, Math.floor(attempts))));
+    if (Number.isFinite(successes)) url.searchParams.set(successesKey, String(Math.max(0, Math.floor(successes))));
 
     let finalUrl = url.toString();
     if (finalUrl.length <= MAX_UNINSTALL_URL_LENGTH) {
       return finalUrl;
     }
 
-    const nonEssentialParams = ["attempts", "successes", "days", "os", "v"];
+    const nonEssentialParams = [attemptsKey, successesKey, daysKey, osKey, versionKey];
     for (const p of nonEssentialParams) {
       url.searchParams.delete(p);
       finalUrl = url.toString();
@@ -182,6 +309,7 @@ function handleInstalled(details) {
 chrome.runtime.onInstalled.addListener(handleInstalled);
 
 chrome.runtime.onStartup.addListener(() => {
+  flushQueuedAnalytics();
   void ensureAlarm();
   void syncUninstallURL();
 });
@@ -220,6 +348,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
+    flushQueuedAnalytics();
     void runWatchdogCycle().catch((error) => {
       logBackgroundDiagnostic("alarm_handler_error", null, error);
       console.warn("WiFi Hammer alarm handler failed:", error);
@@ -290,7 +419,7 @@ async function probeNetwork() {
     const responseUrl = new URL(response.url || PROBE_URL);
     const isFastHost = responseUrl.hostname === "fast.com" || responseUrl.hostname.endsWith(".fast.com");
     if (!isFastHost) {
-      throw new Error("Network probe was redirected.");
+      throw tagWakeError(new Error("Network probe was redirected."), { kind: "captive_portal" });
     }
     await response.body?.cancel?.();
     return { healthy: rttMs <= PROBE_RTT_THRESHOLD_MS, rttMs };
@@ -358,13 +487,16 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
   const wakeTrigger = trigger || (fullTest ? "manual" : "auto");
   if (measurementInFlight) {
     logBackgroundDiagnostic("wake_aborted", { reason: "already_running" });
-    sendAnalyticsEvent("wake_failure", {
+    sendAnalyticsEvent("wake_failure", buildWakeFailureParams({
       trigger: wakeTrigger,
-      error_type: "other"
-    });
+      classified: { errorType: "already_running" },
+      attemptCount: 0
+    }), QUEUED_EVENT_OPTIONS);
     throw new Error("A wake-up is already running.");
   }
   measurementInFlight = true;
+  wakeRun.attempts = 0;
+  wakeRun.exhausted = false;
   const startedAt = Date.now();
   logBackgroundDiagnostic("wake_start", { mode: wakeTrigger });
   await incrementWakeCounter(WAKE_ATTEMPTS_KEY);
@@ -424,17 +556,19 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
     return history.at(-1);
   } catch (error) {
     const timeToFailMs = Math.max(0, Date.now() - startedAt);
-    const errorType = categorizeWakeError(error);
+    const classified = classifyWakeFailure(error, { attemptsExhausted: wakeRun.exhausted });
     logBackgroundDiagnostic("wake_failure", {
       mode: wakeTrigger,
-      errorType,
+      errorType: classified.errorType,
       timeToFailMs
     }, error);
-    sendAnalyticsEvent("wake_failure", {
+    sendAnalyticsEvent("wake_failure", buildWakeFailureParams({
       trigger: wakeTrigger,
-      error_type: errorType,
-      time_to_fail_ms: timeToFailMs
-    });
+      classified,
+      error,
+      attemptCount: wakeRun.attempts,
+      timeToFailMs
+    }), QUEUED_EVENT_OPTIONS);
     console.warn("WiFi Hammer speed nudge failed:", error);
     const previous = await chrome.storage.local.get(STATUS_KEY);
     const prior = previous[STATUS_KEY] || {};
@@ -462,13 +596,15 @@ async function measureConnection({ fullTest = false } = {}) {
   }
 
   let lastError;
-  for (const target of targets.slice(0, 3)) {
+  for (const target of targets.slice(0, MAX_TARGET_ATTEMPTS)) {
+    wakeRun.attempts++;
     try {
       return await measureTarget(target, targets, fullTest);
     } catch (error) {
       lastError = error;
     }
   }
+  wakeRun.exhausted = true;
   throw lastError || new Error("Network wake-up failed.");
 }
 
@@ -675,7 +811,12 @@ async function fetchFastConfig({
           note: "Speed test endpoint unreachable",
           attempts
         }, err);
-        throw new Error("Couldn't reach the speed test — check your connection.");
+        const wrappedError = new Error("Couldn't reach the speed test — check your connection.");
+        const originalTag = getWakeErrorTag(err);
+        if (originalTag && Object.keys(originalTag).length > 0) {
+          tagWakeError(wrappedError, originalTag);
+        }
+        throw wrappedError;
       }
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
@@ -692,7 +833,11 @@ async function fetchJson(url) {
 
 async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const externalSignal = options.signal;
   const abortFromCaller = () => controller.abort();
   externalSignal?.addEventListener("abort", abortFromCaller, { once: true });
@@ -702,9 +847,15 @@ async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
       signal: controller.signal
     });
     if (!response.ok) {
-      throw new Error(`Network failed (${response.status}).`);
+      throw tagWakeError(new Error(`Network failed (${response.status}).`), {
+        kind: "http_error",
+        status: response.status
+      });
     }
     return response;
+  } catch (error) {
+    if (error?.name === "AbortError" && !timedOut) tagWakeError(error, { kind: "aborted" });
+    throw error;
   } finally {
     clearTimeout(timeout);
     externalSignal?.removeEventListener("abort", abortFromCaller);
