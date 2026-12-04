@@ -24,6 +24,8 @@ const context = {
   console,
   setTimeout,
   clearTimeout,
+  setImmediate,
+  clearImmediate,
   Promise,
   Date,
   Number,
@@ -642,9 +644,54 @@ Promise.all([
     process.exitCode = 1;
   });
 
-// Note: Full fetchFastConfig recovery-retry integration test (90s retry window, transient
-// failures recover) is documented in RECOVERY.md but can't run in VM context due to async/
-// setTimeout limitations. The tests below verify the classification behavior after retries.
+// Regression: connection drops while the router wakes, then returns. fetchFastConfig
+// must ride it out instead of failing on the first unreachable attempt.
+// Create a separate VM context with fake timers to avoid real delays.
+(async () => {
+  const fakeTimeState = { value: Date.now(), retryDelaysOnly: false };
+  
+  const fakeTimerContext = {
+    ...context,
+    setTimeout: (fn, ms) => {
+      // Only advance time for small delays (retry delays), not for REQUEST_TIMEOUT_MS
+      if (ms < 1000) {
+        fakeTimeState.value += ms;
+      }
+      // Use setImmediate to make it async but immediate
+      return setImmediate(fn);
+    },
+    clearTimeout: clearImmediate,
+    Date: {
+      ...Date,
+      now: () => fakeTimeState.value
+    }
+  };
+  
+  // Load background.js with fake timers
+  vm.runInNewContext(`${source}\nthis.testFetchFastConfig = fetchFastConfig;`, fakeTimerContext);
+  
+  let configCalls = 0;
+  fakeTimerContext.fetch = async (url) => {
+    const u = String(url);
+    if (!u.includes("api.fast.com")) throw new Error("offline");
+    configCalls += 1;
+    if (configCalls < 4) throw new Error("offline");
+    return { ok: true, json: async () => ({ targets: [{ url: "https://x/speedtest" }] }) };
+  };
+  const config = await fakeTimerContext.testFetchFastConfig({ recoveryWindowMs: 5000, retryDelayMs: 1 });
+  if (configCalls !== 4 || config.targets.length !== 1) throw new Error("fetchFastConfig did not retry until recovery");
+
+  // Test failure after window
+  fakeTimeState.value = Date.now();
+  fakeTimerContext.fetch = async () => { throw new Error("offline"); };
+  let failed = false;
+  try { await fakeTimerContext.testFetchFastConfig({ recoveryWindowMs: 20, retryDelayMs: 5 }); } catch (e) {
+    failed = /speed test/.test(e.message);
+  }
+  if (!failed) throw new Error("fetchFastConfig should fail after the recovery window");
+  
+  console.log("recovery-retry tests passed");
+})().catch((e) => { console.error(e); process.exit(1); });
 
 // Verify: error wrapped after retry window preserves underlying http error classification
 // This test simulates what happens in fetchFastConfig when retries are exhausted
