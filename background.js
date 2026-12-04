@@ -18,6 +18,10 @@ const CONFIG_ENDPOINT = "https://api.fast.com/netflix/speedtest/v2";
 const FAST_FALLBACK_TOKEN = "YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm";
 const RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours — rolling window
 const REQUEST_TIMEOUT_MS = 10_000;
+// A router wake-up drops the link for ~30-60s, so keep retrying the speed-test
+// config instead of reporting "unreachable" while the connection is coming back.
+const RECOVERY_WINDOW_MS = 90_000;
+const RECOVERY_RETRY_DELAY_MS = 3_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const PROBE_RTT_THRESHOLD_MS = 3_000;
 const PROBE_FAILURE_THRESHOLD = 2;

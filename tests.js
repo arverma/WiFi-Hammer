@@ -693,6 +693,45 @@ Promise.all([
   console.log("recovery-retry tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 
+// Test fetchFastConfig with NO options (defaults) to verify RECOVERY_WINDOW_MS/RECOVERY_RETRY_DELAY_MS resolve
+(async () => {
+  const fakeTimeState = { value: Date.now() };
+  
+  const fakeTimerContext = {
+    ...context,
+    setTimeout: (fn, ms) => {
+      if (ms < 1000) {
+        fakeTimeState.value += ms;
+      }
+      return setImmediate(fn);
+    },
+    clearTimeout: clearImmediate,
+    Date: {
+      ...Date,
+      now: () => fakeTimeState.value
+    }
+  };
+  
+  vm.runInNewContext(`${source}\nthis.testFetchFastConfig = fetchFastConfig;`, fakeTimerContext);
+  
+  let configCalls = 0;
+  fakeTimerContext.fetch = async (url) => {
+    const u = String(url);
+    if (!u.includes("api.fast.com")) throw new Error("offline");
+    configCalls += 1;
+    if (configCalls < 4) throw new Error("offline");
+    return { ok: true, json: async () => ({ targets: [{ url: "https://x/speedtest" }] }) };
+  };
+  
+  // Call with NO options - should use RECOVERY_WINDOW_MS and RECOVERY_RETRY_DELAY_MS defaults
+  const config = await fakeTimerContext.testFetchFastConfig();
+  if (configCalls !== 4 || config.targets.length !== 1) {
+    throw new Error(`fetchFastConfig defaults test failed: configCalls=${configCalls}`);
+  }
+  
+  console.log("recovery defaults test passed");
+})().catch((e) => { console.error(e); process.exit(1); });
+
 // Verify: error wrapped after retry window preserves underlying http error classification
 // This test simulates what happens in fetchFastConfig when retries are exhausted
 (async function testRetryWindowErrorClassification() {
