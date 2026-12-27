@@ -21,7 +21,7 @@ const CLOUDFLARE_UP_URL = "https://speed.cloudflare.com/__up";
 const CLOUDFLARE_PROBE_URL = `${CLOUDFLARE_DOWN_URL}?bytes=0`;
 const CLOUDFLARE_TARGET = Object.freeze({
   provider: "cloudflare",
-  name: "speed.cloudflare.com",
+  name: "fallback", // shown in the Diagnostics panel, so no vendor name
   url: CLOUDFLARE_DOWN_URL
 });
 const RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours — rolling window
@@ -712,7 +712,7 @@ async function measureConnection({
       try {
         return await tryCloudflareFallback({
           fullTest,
-          reason: "fast_targets_failed",
+          reason: "primary_targets_failed",
           primaryError: targetError,
           timeoutMs: REQUEST_TIMEOUT_MS
         });
@@ -725,7 +725,7 @@ async function measureConnection({
     try {
       return await tryCloudflareFallback({
         fullTest,
-        reason: configError?.message === "Could not reach the network." ? "fast_invalid_targets" : "fast_config_failed",
+        reason: configError?.message === "Could not reach the network." ? "primary_invalid_targets" : "primary_config_failed",
         primaryError: configError,
         timeoutMs: remainingTimeoutMs(deadline, REQUEST_TIMEOUT_MS)
       });

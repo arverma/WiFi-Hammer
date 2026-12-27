@@ -757,8 +757,6 @@ Promise.all([
   if (classification.errorType === "speedtest_unreachable") {
     throw new Error("Post-retry http error should not be classified as speedtest_unreachable");
   }
-  // Verify: error wrapped after retry window preserves underlying http error classification
-  // This test simulates what happens in fetchFastConfig when retries are exhausted
   if (classification.errorType !== "http_error" || classification.httpStatus !== 503) {
     throw new Error(`Expected http_error/503, got ${classification.errorType}/${classification.httpStatus}`);
   }
@@ -768,6 +766,7 @@ Promise.all([
 
 // --- Cloudflare fallback, watchdog probe fallback, and privacy scrubbing tests ---
 (async function testCloudflareFallbackSuite() {
+  const hostOf = (url) => new URL(url).hostname;
   const createBgSandbox = (fakeTimeState) => {
     const events = [];
     const logs = [];
@@ -877,7 +876,7 @@ Promise.all([
       if (u.startsWith("https://api.fast.com/")) {
         return { ok: true, json: async () => ({ targets: [{ url: "https://edge.nflxvideo.net/speedtest?c=1", name: "fast-edge" }] }) };
       }
-      if (u.includes("edge.nflxvideo.net")) {
+      if (hostOf(u) === "edge.nflxvideo.net") {
         const size = opts.method === "GET" ? 128_000 : 0;
         return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(size) };
       }
@@ -885,7 +884,7 @@ Promise.all([
     };
     const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
     if (res.provider !== "primary") throw new Error(`Expected primary provider, got ${res.provider}`);
-    if (calledUrls.some((u) => u.includes("cloudflare"))) throw new Error("Cloudflare should not be called when Fast.com succeeds");
+    if (calledUrls.some((u) => hostOf(u) === "speed.cloudflare.com")) throw new Error("Cloudflare should not be called when Fast.com succeeds");
   }
 
   // 2. Fallback on Fast.com API HTTP error (403)
@@ -894,7 +893,7 @@ Promise.all([
     let cfUploadContentType = null;
     sandbox.fetch = async (url, opts = {}) => {
       const u = String(url);
-      if (u.includes("fast.com")) return { ok: false, status: 403 };
+      if (["fast.com", "api.fast.com"].includes(hostOf(u))) return { ok: false, status: 403 };
       if (u.startsWith("https://speed.cloudflare.com/__down")) {
         const bytes = Number(new URL(u).searchParams.get("bytes") || 0);
         return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(bytes) };
@@ -907,14 +906,15 @@ Promise.all([
     };
     const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
     if (res.provider !== "fallback") throw new Error(`Expected fallback provider, got ${res.provider}`);
+    if (/cloudflare/i.test(JSON.stringify([res, logs]))) throw new Error("Fallback provider name leaked into the result or diagnostics");
     if (!Number.isFinite(res.downloadMbps) || !Number.isFinite(res.uploadMbps) || res.downloadBytes !== 128_000 || res.uploadBytes !== 64_000) {
       throw new Error(`Unexpected Cloudflare probe measurement: ${JSON.stringify(res)}`);
     }
     if (cfUploadContentType !== "text/plain") {
       throw new Error(`Expected CORS-safelisted text/plain Content-Type on Cloudflare upload, got ${cfUploadContentType}`);
     }
-    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "fast_config_failed")) {
-      throw new Error("Expected fallback_triggered diagnostic log for fast_config_failed");
+    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "primary_config_failed")) {
+      throw new Error("Expected fallback_triggered diagnostic log for primary_config_failed");
     }
   }
 
@@ -938,8 +938,8 @@ Promise.all([
     };
     const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
     if (res.provider !== "fallback") throw new Error("Expected fallback on invalid Fast.com targets");
-    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "fast_invalid_targets")) {
-      throw new Error("Expected fallback_triggered diagnostic log for fast_invalid_targets");
+    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "primary_invalid_targets")) {
+      throw new Error("Expected fallback_triggered diagnostic log for primary_invalid_targets");
     }
   }
 
@@ -962,7 +962,7 @@ Promise.all([
           })
         };
       }
-      if (u.includes("nflxvideo.net")) {
+      if (hostOf(u).endsWith(".nflxvideo.net")) {
         edgeCalls += 1;
         return { ok: false, status: 503 };
       }
@@ -978,8 +978,8 @@ Promise.all([
     const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
     if (edgeCalls !== 3) throw new Error(`Expected 3 Fast.com target attempts before fallback, got ${edgeCalls}`);
     if (res.provider !== "fallback") throw new Error("Expected Cloudflare fallback after all Fast.com targets failed");
-    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "fast_targets_failed")) {
-      throw new Error("Expected fallback_triggered diagnostic log for fast_targets_failed");
+    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "primary_targets_failed")) {
+      throw new Error("Expected fallback_triggered diagnostic log for primary_targets_failed");
     }
   }
 
@@ -996,11 +996,11 @@ Promise.all([
         if (fastApiCalls < 3) throw new TypeError("Failed to fetch");
         return { ok: true, json: async () => ({ targets: [{ url: "https://edge.nflxvideo.net/speedtest" }] }) };
       }
-      if (u.includes("edge.nflxvideo.net")) {
+      if (hostOf(u) === "edge.nflxvideo.net") {
         const size = opts.method === "GET" ? 128_000 : 0;
         return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(size) };
       }
-      if (u.includes("speed.cloudflare.com")) throw new TypeError("Failed to fetch");
+      if (hostOf(u) === "speed.cloudflare.com") throw new TypeError("Failed to fetch");
       throw new Error(`Unexpected URL: ${u}`);
     };
     const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 5000, retryDelayMs: 50 });
@@ -1037,8 +1037,8 @@ Promise.all([
     let cfCalls = 0;
     sandbox.fetch = async (url) => {
       const u = String(url);
-      if (u.includes("fast.com")) throw new TypeError("Failed to fetch");
-      if (u.includes("speed.cloudflare.com")) {
+      if (["fast.com", "api.fast.com"].includes(hostOf(u))) throw new TypeError("Failed to fetch");
+      if (hostOf(u) === "speed.cloudflare.com") {
         cfCalls += 1;
         return { ok: true, url: "https://portal.hotel.local/login", arrayBuffer: async () => new ArrayBuffer(0) };
       }
