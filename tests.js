@@ -757,9 +757,350 @@ Promise.all([
   if (classification.errorType === "speedtest_unreachable") {
     throw new Error("Post-retry http error should not be classified as speedtest_unreachable");
   }
+  // Verify: error wrapped after retry window preserves underlying http error classification
+  // This test simulates what happens in fetchFastConfig when retries are exhausted
   if (classification.errorType !== "http_error" || classification.httpStatus !== 503) {
     throw new Error(`Expected http_error/503, got ${classification.errorType}/${classification.httpStatus}`);
   }
   
   console.log("recovery error classification test passed");
 })().catch(e => { console.error(e); process.exit(1); });
+
+// --- Cloudflare fallback, watchdog probe fallback, and privacy scrubbing tests ---
+(async function testCloudflareFallbackSuite() {
+  const createBgSandbox = (fakeTimeState) => {
+    const events = [];
+    const logs = [];
+    const store = {};
+    const immediates = new Set();
+    const sandbox = {
+      chrome: {
+        runtime: {
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener() {} },
+          sendMessage: async () => {},
+          setUninstallURL: async () => {},
+          getPlatformInfo: async () => ({ os: "mac" }),
+          getBrowserInfo: async () => ({ browser: "Chrome", version: "131.0.6778.86" }),
+          getManifest: () => ({ version: "1.0.9" })
+        },
+        alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } },
+        storage: {
+          local: {
+            get: async (keys) => {
+              if (Array.isArray(keys)) {
+                const res = {};
+                for (const k of keys) res[k] = store[k];
+                return res;
+              }
+              return { [keys]: store[keys] };
+            },
+            set: async (items) => Object.assign(store, items)
+          },
+          session: { get: async () => ({}), set: async () => {} }
+        }
+      },
+      console,
+      setTimeout: fakeTimeState
+        ? (fn, ms) => {
+            if (ms === 50 || ms === 3000) {
+              fakeTimeState.value += ms;
+              const id = setImmediate(() => {
+                immediates.delete(id);
+                fn();
+              });
+              immediates.add(id);
+              return id;
+            }
+            return setTimeout(fn, ms);
+          }
+        : setTimeout,
+      clearTimeout: fakeTimeState
+        ? (id) => {
+            if (immediates.has(id)) {
+              immediates.delete(id);
+              clearImmediate(id);
+            } else {
+              clearTimeout(id);
+            }
+          }
+        : clearTimeout,
+      setImmediate,
+      clearImmediate,
+      Promise,
+      Date: fakeTimeState ? { ...Date, now: () => fakeTimeState.value } : Date,
+      Number,
+      Math,
+      String,
+      Array,
+      Object,
+      Uint8Array,
+      ArrayBuffer,
+      URL,
+      URLSearchParams,
+      AbortController,
+      performance,
+      WeakMap,
+      Map,
+      Set,
+      Error,
+      TypeError,
+      DOMException,
+      trackEvent: (name, params, opts) => events.push({ name, params, opts }),
+      logDiagnostic: (source, event, details, error) => logs.push({ source, event, details, error }),
+      fetch: null
+    };
+    vm.runInNewContext(
+      `${source}
+      this.testMeasureConnection = measureConnection;
+      this.testRunSpeedNudge = runSpeedNudge;
+      this.testProbeNetwork = probeNetwork;
+      this.testScrub = scrubErrorText;
+      this.testBuildWakeFailureParams = buildWakeFailureParams;
+      this.testClassify = classifyWakeFailure;
+      this.testExtractValidFastTargets = extractValidFastTargets;`,
+      sandbox
+    );
+    return { sandbox, events, logs, store };
+  };
+
+  // 1. Primary path: Fast.com healthy -> Cloudflare never called
+  {
+    const { sandbox } = createBgSandbox();
+    const calledUrls = [];
+    sandbox.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      calledUrls.push(u);
+      if (u === "https://fast.com/") return { ok: true, text: async () => '<script src="/app-1.js"></script>' };
+      if (u === "https://fast.com/app-1.js") return { ok: true, text: async () => 'getTestOcasParams: { token: "tok123" }' };
+      if (u.startsWith("https://api.fast.com/")) {
+        return { ok: true, json: async () => ({ targets: [{ url: "https://edge.nflxvideo.net/speedtest?c=1", name: "fast-edge" }] }) };
+      }
+      if (u.includes("edge.nflxvideo.net")) {
+        const size = opts.method === "GET" ? 128_000 : 0;
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(size) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
+    if (res.provider !== "primary") throw new Error(`Expected primary provider, got ${res.provider}`);
+    if (calledUrls.some((u) => u.includes("cloudflare"))) throw new Error("Cloudflare should not be called when Fast.com succeeds");
+  }
+
+  // 2. Fallback on Fast.com API HTTP error (403)
+  {
+    const { sandbox, logs } = createBgSandbox();
+    let cfUploadContentType = null;
+    sandbox.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("fast.com")) return { ok: false, status: 403 };
+      if (u.startsWith("https://speed.cloudflare.com/__down")) {
+        const bytes = Number(new URL(u).searchParams.get("bytes") || 0);
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(bytes) };
+      }
+      if (u === "https://speed.cloudflare.com/__up") {
+        cfUploadContentType = opts.headers?.["Content-Type"] || null;
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
+    if (res.provider !== "fallback") throw new Error(`Expected fallback provider, got ${res.provider}`);
+    if (!Number.isFinite(res.downloadMbps) || !Number.isFinite(res.uploadMbps) || res.downloadBytes !== 128_000 || res.uploadBytes !== 64_000) {
+      throw new Error(`Unexpected Cloudflare probe measurement: ${JSON.stringify(res)}`);
+    }
+    if (cfUploadContentType !== "text/plain") {
+      throw new Error(`Expected CORS-safelisted text/plain Content-Type on Cloudflare upload, got ${cfUploadContentType}`);
+    }
+    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "fast_config_failed")) {
+      throw new Error("Expected fallback_triggered diagnostic log for fast_config_failed");
+    }
+  }
+
+  // 3. Fallback on unexpected Fast.com response (empty/invalid targets or non-JSON)
+  {
+    const { sandbox, logs } = createBgSandbox();
+    sandbox.fetch = async (url) => {
+      const u = String(url);
+      if (u === "https://fast.com/") return { ok: true, text: async () => "" };
+      if (u.startsWith("https://api.fast.com/")) {
+        return { ok: true, json: async () => ({ targets: [{ url: "not-a-valid-url" }] }) };
+      }
+      if (u.startsWith("https://speed.cloudflare.com/__down")) {
+        const bytes = Number(new URL(u).searchParams.get("bytes") || 0);
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(bytes) };
+      }
+      if (u === "https://speed.cloudflare.com/__up") {
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
+    if (res.provider !== "fallback") throw new Error("Expected fallback on invalid Fast.com targets");
+    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "fast_invalid_targets")) {
+      throw new Error("Expected fallback_triggered diagnostic log for fast_invalid_targets");
+    }
+  }
+
+  // 4. Fallback on Fast.com edge endpoint failures (all 3 targets fail)
+  {
+    const { sandbox, logs } = createBgSandbox();
+    let edgeCalls = 0;
+    sandbox.fetch = async (url) => {
+      const u = String(url);
+      if (u === "https://fast.com/") return { ok: true, text: async () => "" };
+      if (u.startsWith("https://api.fast.com/")) {
+        return {
+          ok: true,
+          json: async () => ({
+            targets: [
+              { url: "https://e1.nflxvideo.net/speedtest" },
+              { url: "https://e2.nflxvideo.net/speedtest" },
+              { url: "https://e3.nflxvideo.net/speedtest" }
+            ]
+          })
+        };
+      }
+      if (u.includes("nflxvideo.net")) {
+        edgeCalls += 1;
+        return { ok: false, status: 503 };
+      }
+      if (u.startsWith("https://speed.cloudflare.com/__down")) {
+        const bytes = Number(new URL(u).searchParams.get("bytes") || 0);
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(bytes) };
+      }
+      if (u === "https://speed.cloudflare.com/__up") {
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 0 });
+    if (edgeCalls !== 3) throw new Error(`Expected 3 Fast.com target attempts before fallback, got ${edgeCalls}`);
+    if (res.provider !== "fallback") throw new Error("Expected Cloudflare fallback after all Fast.com targets failed");
+    if (!logs.some((l) => l.event === "fallback_triggered" && l.details?.reason === "fast_targets_failed")) {
+      throw new Error("Expected fallback_triggered diagnostic log for fast_targets_failed");
+    }
+  }
+
+  // 5. Router wake-up: both fail initially, Fast.com recovers on attempt 3 -> Fast.com stays primary
+  {
+    const fakeTime = { value: Date.now() };
+    const { sandbox } = createBgSandbox(fakeTime);
+    let fastApiCalls = 0;
+    sandbox.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u === "https://fast.com/") throw new TypeError("Failed to fetch");
+      if (u.startsWith("https://api.fast.com/")) {
+        fastApiCalls += 1;
+        if (fastApiCalls < 3) throw new TypeError("Failed to fetch");
+        return { ok: true, json: async () => ({ targets: [{ url: "https://edge.nflxvideo.net/speedtest" }] }) };
+      }
+      if (u.includes("edge.nflxvideo.net")) {
+        const size = opts.method === "GET" ? 128_000 : 0;
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(size) };
+      }
+      if (u.includes("speed.cloudflare.com")) throw new TypeError("Failed to fetch");
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    const res = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 5000, retryDelayMs: 50 });
+    if (fastApiCalls !== 3 || res.provider !== "primary") {
+      throw new Error(`Expected Fast.com recovery on attempt 3 as primary, got calls=${fastApiCalls}, provider=${res.provider}`);
+    }
+  }
+
+  // 6. Both Fast.com and Cloudflare stay down -> bounded recovery window, clean wake_failure telemetry
+  {
+    const fakeTime = { value: Date.now() };
+    const { sandbox, events } = createBgSandbox(fakeTime);
+    sandbox.fetch = async () => { throw new TypeError("Failed to fetch"); };
+    let caught = null;
+    try {
+      await sandbox.testRunSpeedNudge({ fullTest: false, trigger: "auto" });
+    } catch (e) {
+      caught = e;
+    }
+    if (!caught) throw new Error("Expected runSpeedNudge to fail when both providers are unreachable");
+    if (/fast\.com|cloudflare/i.test(caught.message)) {
+      throw new Error(`User-facing error must not expose provider branding: ${caught.message}`);
+    }
+    const failEvent = events.find((e) => e.name === "wake_failure");
+    if (!failEvent || failEvent.params.error_type !== "fetch_network_error" || failEvent.params.fallback_used !== true) {
+      throw new Error(`Unexpected wake_failure event: ${JSON.stringify(failEvent)}`);
+    }
+  }
+
+  // 7. Captive portal redirect on Cloudflare latency check stops immediately with captive_portal
+  {
+    const fakeTime = { value: Date.now() };
+    const { sandbox } = createBgSandbox(fakeTime);
+    let cfCalls = 0;
+    sandbox.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("fast.com")) throw new TypeError("Failed to fetch");
+      if (u.includes("speed.cloudflare.com")) {
+        cfCalls += 1;
+        return { ok: true, url: "https://portal.hotel.local/login", arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    const err = await sandbox.testMeasureConnection({ fullTest: false, recoveryWindowMs: 5000, retryDelayMs: 50 }).catch((e) => e);
+    if (cfCalls !== 1) throw new Error(`Captive portal should stop retries immediately, got ${cfCalls} calls`);
+    if (sandbox.testClassify(err).errorType !== "captive_portal") {
+      throw new Error(`Expected captive_portal classification, got ${sandbox.testClassify(err).errorType}`);
+    }
+  }
+
+  // 8. Watchdog probeNetwork fallback + captive portal handling
+  {
+    const { sandbox, logs } = createBgSandbox();
+    sandbox.fetch = async (url) => {
+      if (url === "https://fast.com/favicon.ico") return { ok: false, status: 503 };
+      if (url === "https://speed.cloudflare.com/__down?bytes=0") {
+        return { ok: true, url, body: { cancel: async () => {} } };
+      }
+      throw new Error(`Unexpected probe URL: ${url}`);
+    };
+    const probe = await sandbox.testProbeNetwork();
+    if (!probe.healthy || !Number.isFinite(probe.rttMs)) {
+      throw new Error(`Expected healthy probe via Cloudflare fallback, got ${JSON.stringify(probe)}`);
+    }
+    if (!logs.some((l) => l.event === "probe_fallback")) {
+      throw new Error("Expected probe_fallback diagnostic log");
+    }
+
+    // Fast.com captive portal should NOT fall back to Cloudflare
+    let cfProbeCalled = false;
+    sandbox.fetch = async (url) => {
+      if (url === "https://fast.com/favicon.ico") {
+        return { ok: true, url: "https://captive.local/login", body: { cancel: async () => {} } };
+      }
+      cfProbeCalled = true;
+      return { ok: true, url, body: { cancel: async () => {} } };
+    };
+    const captiveProbe = await sandbox.testProbeNetwork();
+    if (captiveProbe.healthy || captiveProbe.errorType !== "captive_portal" || cfProbeCalled) {
+      throw new Error(`Captive portal probe should fail immediately without fallback: ${JSON.stringify(captiveProbe)}`);
+    }
+  }
+
+  // 9. Privacy scrubbing & UI branding checks
+  {
+    const { sandbox } = createBgSandbox();
+    const scrubbed = sandbox.testScrub("error from speed.cloudflare.com/test", 100);
+    if (/cloudflare/i.test(scrubbed)) throw new Error(`scrubErrorText failed to scrub cloudflare: ${scrubbed}`);
+    if (!analytics.isUrlOrIp("speed.cloudflare.com") || !analytics.isUrlOrIp("cloudflare")) {
+      throw new Error("analytics.isUrlOrIp failed to flag cloudflare");
+    }
+    const popupHtml = fs.readFileSync("popup.html", "utf8");
+    const popupJs = fs.readFileSync("popup.js", "utf8");
+    if (/fast\.com|cloudflare/i.test(popupHtml) || /fast\.com|cloudflare/i.test(popupJs)) {
+      throw new Error("User-facing popup UI must not contain Fast.com or Cloudflare branding");
+    }
+  }
+
+  console.log("cloudflare fallback tests passed");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

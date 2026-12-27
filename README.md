@@ -6,12 +6,12 @@ A Chrome extension that wakes a stuck Wi‑Fi connection with one click, so you 
 
 ## How it works
 
-Stuck Wi‑Fi is usually an idle link, not a broken router. WiFi Hammer sends real traffic through the connection to wake it up, using Fast.com's test servers.
+Stuck Wi‑Fi is usually an idle link, not a broken router. WiFi Hammer sends real traffic through the connection to wake it up, using Fast.com's test servers (with Cloudflare's public speed test as an automatic fallback if Fast.com is unavailable).
 
 | | Auto hammer | Hammer Hard |
 |---|---|---|
 | Trigger | A cheap check every 5 min to 6 hr (default 30 min), first run 1 min after enabling | You click it, then confirm with a second tap |
-| Traffic | One tiny Fast.com request; it hard-hammers only after two failed checks | A full speed test: up to 10 s down and 10 s up, up to 8 connections |
+| Traffic | One tiny Fast.com request (falling back to Cloudflare if unreachable); it hard-hammers only after two failed checks | A full speed test: up to 10 s down and 10 s up, up to 8 connections |
 | Data used | Usually only the small response body | Can be a lot. On a limited plan, use it sparingly |
 | Speeds shown | Only after an automatic recovery | Real speeds |
 | In the 24-hour chart | Automatic recoveries | No |
@@ -50,13 +50,14 @@ The zip contains the popup, service worker, analytics and diagnostics scripts, i
 **Stays on your device** (`chrome.storage.local`): your settings, the wake history behind the chart, and the diagnostics log. None of it is uploaded in bulk.
 
 **Network traffic:**
-- **Fast.com and Netflix Open Connect:** the speed-test servers used for waking and measuring.
+- **Fast.com and Netflix Open Connect:** the primary speed-test servers used for waking and measuring.
+- **Cloudflare Speed Test (`speed.cloudflare.com`):** automatic fallback if Fast.com is unavailable. Uses standard CORS requests and requires no additional host permission.
 - **Google Analytics:** WiFi Hammer sends anonymous usage events (no URLs, IPs, or personal data) to Google Analytics to help improve the extension. Events cover popup usage, network probes, automatic recovery decisions, pressing Hammer Hard, turning auto wake on or off, changing the interval, wake success or failure, and the rating prompt. They include anonymous before/after speed readings in Mbps, probe results and timing, your parsed operating system (`os`), parsed Chrome version (`chrome_version`), the extension version (`app_version`), and a random ID generated on your device that isn't linked to you. If a wake fails while the internet is down, that one event is kept locally (up to 20 events, 48 hours) and sent when the connection returns. It never sends raw user-agent strings, SSIDs, visited URLs, or IP addresses.
 - **Uninstall feedback:** after uninstalling, you land on an optional feedback form. The link carries the extension version, operating system, days installed and wake counts.
 
-**Permissions:** `alarms` for the schedule, `storage` for local data, and host access limited to `fast.com` and `nflxvideo.net`. Analytics needs no host permission.
+**Permissions:** `alarms` for the schedule, `storage` for local data, and host access limited to `fast.com` and `nflxvideo.net`. Cloudflare fallback and analytics need no host permission.
 
-Fast.com's API is undocumented and may change. If it does, the extension shows the failure and records nothing made up. The watchdog uses only an already-permitted Fast.com request and does not add a host permission.
+Fast.com's API is undocumented and may change. If it fails or returns unexpected data, WiFi Hammer automatically falls back to Cloudflare's public speed test without requiring new permissions. If both fail, the extension shows the failure and records nothing made up.
 
 This extension does not make your plan faster. It only wakes a stuck connection.
 
