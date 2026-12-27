@@ -165,7 +165,7 @@
     // Checks for http/https URLs, common domains/paths, and IPv4 addresses
     if (/^https?:\/\//i.test(value)) return true;
     if (/\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/.test(value)) return true;
-    if (/fast\.com|netflix|nflxvideo/i.test(value)) return true;
+    if (/fast\.com|netflix|nflxvideo|cloudflare/i.test(value)) return true;
     return false;
   }
 

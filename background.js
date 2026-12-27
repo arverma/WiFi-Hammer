@@ -16,11 +16,21 @@ const FAST_HOME_URL = "https://fast.com/";
 const PROBE_URL = "https://fast.com/favicon.ico";
 const CONFIG_ENDPOINT = "https://api.fast.com/netflix/speedtest/v2";
 const FAST_FALLBACK_TOKEN = "YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm";
+const CLOUDFLARE_DOWN_URL = "https://speed.cloudflare.com/__down";
+const CLOUDFLARE_UP_URL = "https://speed.cloudflare.com/__up";
+const CLOUDFLARE_PROBE_URL = `${CLOUDFLARE_DOWN_URL}?bytes=0`;
+const CLOUDFLARE_TARGET = Object.freeze({
+  provider: "cloudflare",
+  name: "fallback", // shown in the Diagnostics panel, so no vendor name
+  url: CLOUDFLARE_DOWN_URL
+});
 const RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours — rolling window
 const REQUEST_TIMEOUT_MS = 10_000;
+const FAST_SCRAPE_TIMEOUT_MS = 5_000;
 // A router wake-up drops the link for ~30-60s, so keep retrying the speed-test
 // config instead of reporting "unreachable" while the connection is coming back.
 const RECOVERY_WINDOW_MS = 90_000;
+const PROBE_RECOVERY_WINDOW_MS = 20_000;
 const RECOVERY_RETRY_DELAY_MS = 3_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const PROBE_RTT_THRESHOLD_MS = 3_000;
@@ -37,7 +47,7 @@ const MAX_TARGET_ATTEMPTS = 3;
 let measurementInFlight = false;
 // Per-run context so wake_failure can report how far the wake got. Only one
 // run can be in flight (measurementInFlight), so module state is safe.
-const wakeRun = { attempts: 0, exhausted: false };
+const wakeRun = { attempts: 0, exhausted: false, fallbackUsed: false };
 // Out-of-band tags on thrown errors; keeps every user-visible message unchanged.
 const wakeErrorTags = new WeakMap();
 
@@ -94,7 +104,7 @@ function scrubErrorText(value, maxLength) {
     .replace(/[^\s@]+@[^\s@]+/g, "[email]")
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip]")
     .replace(/\b(?:[0-9a-f]{0,4}:){2,}[0-9a-f]{0,4}\b/gi, "[ip]")
-    .replace(/\b[\w-]*(?:fast\.com|netflix|nflxvideo)[\w.-]*/gi, "[host]")
+    .replace(/\b[\w-]*(?:fast\.com|netflix|nflxvideo|cloudflare)[\w.-]*/gi, "[host]")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLength);
@@ -154,7 +164,7 @@ function categorizeWakeError(error) {
 }
 
 // Single place that shapes wake_failure params, so error_type is always set.
-function buildWakeFailureParams({ trigger, classified, error, attemptCount, timeToFailMs }) {
+function buildWakeFailureParams({ trigger, classified, error, attemptCount, timeToFailMs, fallbackUsed }) {
   const errorType = classified?.errorType || "other";
   const params = {
     trigger,
@@ -162,6 +172,7 @@ function buildWakeFailureParams({ trigger, classified, error, attemptCount, time
     attempt_count: Number.isFinite(attemptCount) ? attemptCount : 0
   };
   if (Number.isFinite(timeToFailMs)) params.time_to_fail_ms = timeToFailMs;
+  if (typeof fallbackUsed === "boolean") params.fallback_used = fallbackUsed;
   if (errorType === "http_error" && Number.isFinite(classified.httpStatus)) {
     params.http_status = classified.httpStatus;
   }
@@ -408,27 +419,56 @@ function shouldTriggerWatchdogHammer({ healthy, consecutiveFailures }) {
   return !healthy && consecutiveFailures >= PROBE_FAILURE_THRESHOLD;
 }
 
+function isFastHost(hostname) {
+  return hostname === "fast.com" || hostname.endsWith(".fast.com");
+}
+
+function isCloudflareHost(hostname) {
+  return hostname === "speed.cloudflare.com";
+}
+
+async function probeUrl(url, hostMatches) {
+  const startedAt = performance.now();
+  const response = await fetchWithTimeout(url, {
+    cache: "no-store",
+    credentials: "omit"
+  }, PROBE_TIMEOUT_MS);
+  const rttMs = Math.round(performance.now() - startedAt);
+  const responseUrl = new URL(response.url || url);
+  if (!hostMatches(responseUrl.hostname)) {
+    throw tagWakeError(new Error("Network probe was redirected."), { kind: "captive_portal" });
+  }
+  await response.body?.cancel?.();
+  return { healthy: rttMs <= PROBE_RTT_THRESHOLD_MS, rttMs };
+}
+
 async function probeNetwork() {
   const startedAt = performance.now();
   try {
-    const response = await fetchWithTimeout(PROBE_URL, {
-      cache: "no-store",
-      credentials: "omit"
-    }, PROBE_TIMEOUT_MS);
-    const rttMs = Math.round(performance.now() - startedAt);
-    const responseUrl = new URL(response.url || PROBE_URL);
-    const isFastHost = responseUrl.hostname === "fast.com" || responseUrl.hostname.endsWith(".fast.com");
-    if (!isFastHost) {
-      throw tagWakeError(new Error("Network probe was redirected."), { kind: "captive_portal" });
+    return { ...(await probeUrl(PROBE_URL, isFastHost)), fallbackUsed: false };
+  } catch (primaryError) {
+    if (getWakeErrorTag(primaryError).kind === "captive_portal") {
+      return {
+        healthy: false,
+        rttMs: Math.round(performance.now() - startedAt),
+        errorType: categorizeWakeError(primaryError),
+        fallbackUsed: false
+      };
     }
-    await response.body?.cancel?.();
-    return { healthy: rttMs <= PROBE_RTT_THRESHOLD_MS, rttMs };
-  } catch (error) {
-    return {
-      healthy: false,
-      rttMs: Math.round(performance.now() - startedAt),
-      errorType: categorizeWakeError(error)
-    };
+    logBackgroundDiagnostic("probe_fallback", {
+      errorType: categorizeWakeError(primaryError)
+    }, primaryError);
+    const fallbackStartedAt = performance.now();
+    try {
+      return { ...(await probeUrl(CLOUDFLARE_PROBE_URL, isCloudflareHost)), fallbackUsed: true };
+    } catch (fallbackError) {
+      return {
+        healthy: false,
+        rttMs: Math.round(performance.now() - fallbackStartedAt),
+        errorType: categorizeWakeError(fallbackError),
+        fallbackUsed: true
+      };
+    }
   }
 }
 
@@ -457,7 +497,8 @@ async function runWatchdogCycle() {
     result: probe.healthy ? "ok" : "fail",
     failure_count: consecutiveFailures,
     threshold_ms: PROBE_RTT_THRESHOLD_MS,
-    interval_minutes: state.minutes
+    interval_minutes: state.minutes,
+    fallback_used: Boolean(probe.fallbackUsed)
   };
   if (Number.isFinite(probe.rttMs)) probeParams.rtt_ms = probe.rttMs;
   if (probe.errorType) probeParams.error_type = probe.errorType;
@@ -490,13 +531,15 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
     sendAnalyticsEvent("wake_failure", buildWakeFailureParams({
       trigger: wakeTrigger,
       classified: { errorType: "already_running" },
-      attemptCount: 0
+      attemptCount: 0,
+      fallbackUsed: false
     }), QUEUED_EVENT_OPTIONS);
     throw new Error("A wake-up is already running.");
   }
   measurementInFlight = true;
   wakeRun.attempts = 0;
   wakeRun.exhausted = false;
+  wakeRun.fallbackUsed = false;
   const startedAt = Date.now();
   logBackgroundDiagnostic("wake_start", { mode: wakeTrigger });
   await incrementWakeCounter(WAKE_ATTEMPTS_KEY);
@@ -520,8 +563,10 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
     const beforeDownload = Number.isFinite(previous.downloadMbps) ? previous.downloadMbps : null;
     const beforeUpload = Number.isFinite(previous.uploadMbps) ? previous.uploadMbps : null;
     const timeToRecoverMs = Math.max(0, now - startedAt);
+    const wakeProvider = test.provider || "primary";
     logBackgroundDiagnostic("wake_success", {
       mode: wakeTrigger,
+      provider: wakeProvider,
       downloadMbps: roundMbps(test.downloadMbps),
       uploadMbps: roundMbps(test.uploadMbps),
       timeToRecoverMs,
@@ -529,6 +574,7 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
     });
     sendAnalyticsEvent("wake_success", {
       trigger: wakeTrigger,
+      fallback_used: wakeProvider === "fallback",
       time_to_recover_ms: timeToRecoverMs,
       before_download_mbps: beforeDownload,
       after_download_mbps: roundMbps(test.downloadMbps),
@@ -560,14 +606,16 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
     logBackgroundDiagnostic("wake_failure", {
       mode: wakeTrigger,
       errorType: classified.errorType,
-      timeToFailMs
+      timeToFailMs,
+      fallbackAttempted: wakeRun.fallbackUsed
     }, error);
     sendAnalyticsEvent("wake_failure", buildWakeFailureParams({
       trigger: wakeTrigger,
       classified,
       error,
       attemptCount: wakeRun.attempts,
-      timeToFailMs
+      timeToFailMs,
+      fallbackUsed: wakeRun.fallbackUsed
     }), QUEUED_EVENT_OPTIONS);
     console.warn("WiFi Hammer speed nudge failed:", error);
     const previous = await chrome.storage.local.get(STATUS_KEY);
@@ -588,31 +636,170 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
   }
 }
 
-async function measureConnection({ fullTest = false } = {}) {
-  const config = await fetchFastConfig();
-  const targets = Array.isArray(config.targets) ? config.targets : [];
-  if (targets.length === 0) {
-    throw new Error("Could not reach the network.");
+function extractValidFastTargets(config) {
+  if (!config || typeof config !== "object" || !Array.isArray(config.targets)) {
+    return [];
   }
-
-  let lastError;
-  for (const target of targets.slice(0, MAX_TARGET_ATTEMPTS)) {
-    wakeRun.attempts++;
+  return config.targets.filter((target) => {
+    if (!target || typeof target.url !== "string") return false;
     try {
-      return await measureTarget(target, targets, fullTest);
-    } catch (error) {
-      lastError = error;
+      const parsed = new URL(target.url);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+      return false;
     }
-  }
-  wakeRun.exhausted = true;
-  throw lastError || new Error("Network wake-up failed.");
+  });
 }
 
-async function measureTarget(target, targets, fullTest) {
-  const unloadedLatencyMs = await measureLatency(target);
+function remainingTimeoutMs(deadline, maxMs = REQUEST_TIMEOUT_MS) {
+  if (!Number.isFinite(deadline)) return maxMs;
+  return Math.max(1000, Math.min(maxMs, deadline - Date.now()));
+}
+
+async function tryCloudflareFallback({ fullTest, reason, primaryError, timeoutMs }) {
+  wakeRun.fallbackUsed = true;
+  wakeRun.attempts++;
+  logBackgroundDiagnostic("fallback_triggered", {
+    reason,
+    errorType: primaryError ? categorizeWakeError(primaryError) : null
+  }, primaryError || null);
+  return measureTarget(CLOUDFLARE_TARGET, [CLOUDFLARE_TARGET], fullTest, timeoutMs);
+}
+
+async function measureConnection({
+  fullTest = false,
+  recoveryWindowMs = fullTest ? RECOVERY_WINDOW_MS : PROBE_RECOVERY_WINDOW_MS,
+  retryDelayMs = RECOVERY_RETRY_DELAY_MS
+} = {}) {
+  const hasWindow = recoveryWindowMs > 0;
+  const deadline = hasWindow ? Date.now() + recoveryWindowMs : Infinity;
+  const scrapeTimeoutMs = hasWindow
+    ? Math.min(FAST_SCRAPE_TIMEOUT_MS, Math.max(1000, Math.floor(recoveryWindowMs / 4)))
+    : FAST_SCRAPE_TIMEOUT_MS;
+  const fastToken = await resolveFastToken(scrapeTimeoutMs);
+  let lastError;
+  let cycle = 0;
+
+  while (true) {
+    cycle += 1;
+    let targets = [];
+    let configError = null;
+    try {
+      const configTimeoutMs = cycle === 1 && hasWindow
+        ? Math.min(REQUEST_TIMEOUT_MS, Math.max(1000, Math.floor(recoveryWindowMs / 2)))
+        : remainingTimeoutMs(deadline, REQUEST_TIMEOUT_MS);
+      const config = await fetchFastConfig({
+        recoveryWindowMs: 0,
+        retryDelayMs,
+        requestTimeoutMs: configTimeoutMs,
+        token: fastToken
+      });
+      targets = extractValidFastTargets(config);
+      if (targets.length === 0) {
+        configError = new Error("Could not reach the network.");
+      }
+    } catch (error) {
+      configError = error;
+    }
+
+    if (targets.length > 0) {
+      let targetError;
+      for (const target of targets.slice(0, MAX_TARGET_ATTEMPTS)) {
+        wakeRun.attempts++;
+        try {
+          return await measureTarget(target, targets, fullTest);
+        } catch (error) {
+          targetError = error;
+        }
+      }
+
+      try {
+        return await tryCloudflareFallback({
+          fullTest,
+          reason: "primary_targets_failed",
+          primaryError: targetError,
+          timeoutMs: REQUEST_TIMEOUT_MS
+        });
+      } catch (fallbackError) {
+        wakeRun.exhausted = true;
+        throw fallbackError || targetError || new Error("Network wake-up failed.");
+      }
+    }
+
+    try {
+      return await tryCloudflareFallback({
+        fullTest,
+        reason: configError?.message === "Could not reach the network." ? "primary_invalid_targets" : "primary_config_failed",
+        primaryError: configError,
+        timeoutMs: remainingTimeoutMs(deadline, REQUEST_TIMEOUT_MS)
+      });
+    } catch (fallbackError) {
+      lastError = fallbackError;
+      const fallbackType = categorizeWakeError(fallbackError);
+      if (fallbackType === "aborted" || fallbackType === "no_data_received" || fallbackType === "captive_portal") {
+        throw fallbackError;
+      }
+      if (!hasWindow || Date.now() + retryDelayMs >= deadline) {
+        throw lastError || configError || new Error("Couldn't reach the speed test — check your connection.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+}
+
+function buildTargetRequest(type, target, bytes) {
+  if (target?.provider === "cloudflare") {
+    if (type === "latency") {
+      return {
+        url: CLOUDFLARE_PROBE_URL,
+        options: {
+          method: "GET",
+          cache: "no-store",
+          credentials: "omit"
+        }
+      };
+    }
+    if (type === "upload") {
+      // text/plain is CORS-safelisted, avoiding an OPTIONS preflight on /__up.
+      return {
+        url: CLOUDFLARE_UP_URL,
+        options: {
+          method: "POST",
+          body: new Uint8Array(bytes),
+          cache: "no-store",
+          credentials: "omit",
+          headers: { "Content-Type": "text/plain" }
+        }
+      };
+    }
+    return {
+      url: `${CLOUDFLARE_DOWN_URL}?bytes=${bytes}`,
+      options: {
+        method: "GET",
+        cache: "no-store",
+        credentials: "omit"
+      }
+    };
+  }
+
+  return {
+    url: rangeUrl(target.url, type === "latency" ? 0 : bytes),
+    options: {
+      method: type === "download" ? "GET" : "POST",
+      body: type === "download" ? undefined : new Uint8Array(type === "latency" ? 0 : bytes),
+      cache: "no-store",
+      credentials: "omit",
+      headers: type === "download" ? {} : { "Content-Type": "application/octet-stream" }
+    }
+  };
+}
+
+async function measureTarget(target, targets, fullTest, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const provider = target?.provider === "cloudflare" ? "fallback" : "primary";
+  const unloadedLatencyMs = await measureLatency(target, timeoutMs);
   if (!fullTest) {
-    const download = await transferProbe("download", target, PROBE_DOWNLOAD_BYTES);
-    const upload = await transferProbe("upload", target, PROBE_UPLOAD_BYTES);
+    const download = await transferProbe("download", target, PROBE_DOWNLOAD_BYTES, timeoutMs);
+    const upload = await transferProbe("upload", target, PROBE_UPLOAD_BYTES, timeoutMs);
     return {
       downloadMbps: download.mbps,
       uploadMbps: upload.mbps,
@@ -621,6 +808,7 @@ async function measureTarget(target, targets, fullTest) {
       downloadBytes: download.bytes,
       uploadBytes: upload.bytes,
       server: target.name || target.url,
+      provider,
       mode: "probe"
     };
   }
@@ -637,36 +825,31 @@ async function measureTarget(target, targets, fullTest) {
     downloadBytes: download.bytes,
     uploadBytes: upload.bytes,
     server: target.name || target.url,
+    provider,
     mode: "full"
   };
 }
 
-async function transferProbe(type, target, bytes) {
+async function transferProbe(type, target, bytes, timeoutMs = REQUEST_TIMEOUT_MS) {
   const started = performance.now();
-  const response = await fetchWithTimeout(rangeUrl(target.url, bytes), {
-    method: type === "upload" ? "POST" : "GET",
-    body: type === "upload" ? new Uint8Array(bytes) : undefined,
-    cache: "no-store",
-    credentials: "omit",
-    headers: type === "upload" ? { "Content-Type": "application/octet-stream" } : {}
-  });
+  const { url, options } = buildTargetRequest(type, target, bytes);
+  const response = await fetchWithTimeout(url, options, timeoutMs);
   const data = await response.arrayBuffer();
   const measuredBytes = type === "upload" ? bytes : data.byteLength;
+  if (measuredBytes <= 0) throw new Error("Got no data back from the network.");
   return {
     bytes: measuredBytes,
     mbps: (measuredBytes * 8) / Math.max((performance.now() - started) / 1000, 0.001) / 1_000_000
   };
 }
 
-async function measureLatency(target) {
+async function measureLatency(target, timeoutMs = REQUEST_TIMEOUT_MS) {
   const started = performance.now();
-  const response = await fetchWithTimeout(rangeUrl(target.url, 0), {
-    method: "POST",
-    body: new Uint8Array(0),
-    cache: "no-store",
-    credentials: "omit",
-    headers: { "Content-Type": "application/octet-stream" }
-  });
+  const { url, options } = buildTargetRequest("latency", target, 0);
+  const response = await fetchWithTimeout(url, options, timeoutMs);
+  if (target?.provider === "cloudflare" && response.url && !isCloudflareHost(new URL(response.url).hostname)) {
+    throw tagWakeError(new Error("Network probe was redirected."), { kind: "captive_portal" });
+  }
   await response.arrayBuffer();
   return Math.round(performance.now() - started);
 }
@@ -684,13 +867,9 @@ async function measurePhase(type, primaryTarget, targets, chunkBytes) {
       const controller = new AbortController();
       controllers.add(controller);
       try {
-        const url = rangeUrl(target.url, chunkBytes);
+        const { url, options } = buildTargetRequest(type, target, chunkBytes);
         const response = await fetchWithTimeout(url, {
-          method: type === "upload" ? "POST" : "GET",
-          body: type === "upload" ? new Uint8Array(chunkBytes) : undefined,
-          cache: "no-store",
-          credentials: "omit",
-          headers: type === "upload" ? { "Content-Type": "application/octet-stream" } : {},
+          ...options,
           signal: controller.signal
         });
         await readMeasuredBody(type, response, chunkBytes, (byteLength) => {
@@ -761,16 +940,12 @@ async function readMeasuredBody(type, response, chunkBytes, onBytes) {
   return total;
 }
 
-async function fetchFastConfig({
-  recoveryWindowMs = RECOVERY_WINDOW_MS,
-  retryDelayMs = RECOVERY_RETRY_DELAY_MS
-} = {}) {
-  let token = null;
+async function resolveFastToken(timeoutMs = FAST_SCRAPE_TIMEOUT_MS) {
   try {
     const homeResponse = await fetchWithTimeout(FAST_HOME_URL, {
       cache: "no-store",
       credentials: "omit"
-    });
+    }, timeoutMs);
     const homeHtml = await homeResponse.text();
     const scriptMatch = homeHtml.match(/<script[^>]+src\s*=\s*["'](\/app-[^"']+\.js)["']/i)
       || homeHtml.match(/(\/app-[^"'<>]+\.js)/i);
@@ -778,25 +953,32 @@ async function fetchFastConfig({
       const scriptResponse = await fetchWithTimeout(new URL(scriptMatch[1], FAST_HOME_URL), {
         cache: "no-store",
         credentials: "omit"
-      });
+      }, timeoutMs);
       const script = await scriptResponse.text();
       const tokenMatch = script.match(/getTestOcasParams\s*:\s*\{[^}]*?token\s*:\s*["']([^"']+)["']/);
       if (tokenMatch) {
-        token = tokenMatch[1];
+        return tokenMatch[1];
       }
     }
   } catch (err) {
     logBackgroundDiagnostic("fast_scrape_failed", { note: "Falling back to default token" }, err);
   }
 
-  if (!token) {
-    token = FAST_FALLBACK_TOKEN;
-    logBackgroundDiagnostic("fast_token_fallback", { token: FAST_FALLBACK_TOKEN });
-  }
+  logBackgroundDiagnostic("fast_token_fallback", { token: FAST_FALLBACK_TOKEN });
+  return FAST_FALLBACK_TOKEN;
+}
+
+async function fetchFastConfig({
+  recoveryWindowMs = RECOVERY_WINDOW_MS,
+  retryDelayMs = RECOVERY_RETRY_DELAY_MS,
+  requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  token
+} = {}) {
+  const resolvedToken = token || await resolveFastToken(Math.min(FAST_SCRAPE_TIMEOUT_MS, requestTimeoutMs));
 
   const configUrl = appendQuery(CONFIG_ENDPOINT, {
     https: "true",
-    token,
+    token: resolvedToken,
     urlCount: 5
   });
   const deadline = Date.now() + recoveryWindowMs;
@@ -804,7 +986,7 @@ async function fetchFastConfig({
   while (true) {
     attempts += 1;
     try {
-      return await fetchJson(configUrl);
+      return await fetchJson(configUrl, requestTimeoutMs);
     } catch (err) {
       if (Date.now() + retryDelayMs >= deadline) {
         logBackgroundDiagnostic("fast_config_failed", {
@@ -823,11 +1005,11 @@ async function fetchFastConfig({
   }
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
   const response = await fetchWithTimeout(url, {
     cache: "no-store",
     credentials: "omit"
-  });
+  }, timeoutMs);
   return response.json();
 }
 
