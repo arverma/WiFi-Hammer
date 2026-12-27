@@ -1199,14 +1199,9 @@ Promise.all([
     let releaseFetch;
     const gate = new Promise((resolve) => { releaseFetch = resolve; });
     // Hold measurementInFlight by hanging the in-flight wake on a deferred fetch.
-    sandbox.fetch = async (url) => {
-      const u = String(url);
-      if (u === "https://fast.com/" || u.includes("fast.com")) {
-        await gate;
-        return { ok: true, text: async () => "" };
-      }
+    sandbox.fetch = async () => {
       await gate;
-      throw new Error(`Unexpected URL while testing overlap: ${u}`);
+      throw new TypeError("Failed to fetch");
     };
     const first = sandbox.testRunSpeedNudge({ fullTest: true, trigger: "manual" });
     // Yield so the first wake sets measurementInFlight before the overlap call.
