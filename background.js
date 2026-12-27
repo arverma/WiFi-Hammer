@@ -445,13 +445,14 @@ async function probeUrl(url, hostMatches) {
 async function probeNetwork() {
   const startedAt = performance.now();
   try {
-    return await probeUrl(PROBE_URL, isFastHost);
+    return { ...(await probeUrl(PROBE_URL, isFastHost)), fallbackUsed: false };
   } catch (primaryError) {
     if (getWakeErrorTag(primaryError).kind === "captive_portal") {
       return {
         healthy: false,
         rttMs: Math.round(performance.now() - startedAt),
-        errorType: categorizeWakeError(primaryError)
+        errorType: categorizeWakeError(primaryError),
+        fallbackUsed: false
       };
     }
     logBackgroundDiagnostic("probe_fallback", {
@@ -459,12 +460,13 @@ async function probeNetwork() {
     }, primaryError);
     const fallbackStartedAt = performance.now();
     try {
-      return await probeUrl(CLOUDFLARE_PROBE_URL, isCloudflareHost);
+      return { ...(await probeUrl(CLOUDFLARE_PROBE_URL, isCloudflareHost)), fallbackUsed: true };
     } catch (fallbackError) {
       return {
         healthy: false,
         rttMs: Math.round(performance.now() - fallbackStartedAt),
-        errorType: categorizeWakeError(fallbackError)
+        errorType: categorizeWakeError(fallbackError),
+        fallbackUsed: true
       };
     }
   }
@@ -495,7 +497,8 @@ async function runWatchdogCycle() {
     result: probe.healthy ? "ok" : "fail",
     failure_count: consecutiveFailures,
     threshold_ms: PROBE_RTT_THRESHOLD_MS,
-    interval_minutes: state.minutes
+    interval_minutes: state.minutes,
+    fallback_used: Boolean(probe.fallbackUsed)
   };
   if (Number.isFinite(probe.rttMs)) probeParams.rtt_ms = probe.rttMs;
   if (probe.errorType) probeParams.error_type = probe.errorType;
@@ -528,7 +531,8 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
     sendAnalyticsEvent("wake_failure", buildWakeFailureParams({
       trigger: wakeTrigger,
       classified: { errorType: "already_running" },
-      attemptCount: 0
+      attemptCount: 0,
+      fallbackUsed: false
     }), QUEUED_EVENT_OPTIONS);
     throw new Error("A wake-up is already running.");
   }
@@ -570,7 +574,7 @@ async function runSpeedNudge({ fullTest = false, trigger } = {}) {
     });
     sendAnalyticsEvent("wake_success", {
       trigger: wakeTrigger,
-      wake_provider: wakeProvider,
+      fallback_used: wakeProvider === "fallback",
       time_to_recover_ms: timeToRecoverMs,
       before_download_mbps: beforeDownload,
       after_download_mbps: roundMbps(test.downloadMbps),

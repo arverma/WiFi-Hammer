@@ -855,6 +855,7 @@ Promise.all([
       this.testMeasureConnection = measureConnection;
       this.testRunSpeedNudge = runSpeedNudge;
       this.testProbeNetwork = probeNetwork;
+      this.testRunWatchdogCycle = runWatchdogCycle;
       this.testScrub = scrubErrorText;
       this.testBuildWakeFailureParams = buildWakeFailureParams;
       this.testClassify = classifyWakeFailure;
@@ -1051,9 +1052,28 @@ Promise.all([
     }
   }
 
-  // 8. Watchdog probeNetwork fallback + captive portal handling
+  // 8. Watchdog probeNetwork + runWatchdogCycle fallback_used tracking
   {
-    const { sandbox, logs } = createBgSandbox();
+    // Primary ok -> fallback_used: false
+    const { sandbox: s1, events: e1 } = createBgSandbox();
+    s1.fetch = async (url) => {
+      if (url === "https://fast.com/favicon.ico") {
+        return { ok: true, url, body: { cancel: async () => {} } };
+      }
+      throw new Error(`Unexpected probe URL: ${url}`);
+    };
+    const p1 = await s1.testProbeNetwork();
+    if (!p1.healthy || p1.fallbackUsed !== false) {
+      throw new Error(`Expected primary probe fallbackUsed=false, got ${JSON.stringify(p1)}`);
+    }
+    await s1.testRunWatchdogCycle();
+    const probeEvt1 = e1.find((e) => e.name === "network_probe");
+    if (!probeEvt1 || probeEvt1.params.result !== "ok" || probeEvt1.params.fallback_used !== false) {
+      throw new Error(`Expected network_probe fallback_used=false, got ${JSON.stringify(probeEvt1)}`);
+    }
+
+    // Fallback ok -> fallback_used: true
+    const { sandbox, logs, events } = createBgSandbox();
     sandbox.fetch = async (url) => {
       if (url === "https://fast.com/favicon.ico") return { ok: false, status: 503 };
       if (url === "https://speed.cloudflare.com/__down?bytes=0") {
@@ -1062,25 +1082,90 @@ Promise.all([
       throw new Error(`Unexpected probe URL: ${url}`);
     };
     const probe = await sandbox.testProbeNetwork();
-    if (!probe.healthy || !Number.isFinite(probe.rttMs)) {
-      throw new Error(`Expected healthy probe via Cloudflare fallback, got ${JSON.stringify(probe)}`);
+    if (!probe.healthy || !Number.isFinite(probe.rttMs) || probe.fallbackUsed !== true) {
+      throw new Error(`Expected healthy probe via Cloudflare fallback with fallbackUsed=true, got ${JSON.stringify(probe)}`);
     }
     if (!logs.some((l) => l.event === "probe_fallback")) {
       throw new Error("Expected probe_fallback diagnostic log");
     }
+    await sandbox.testRunWatchdogCycle();
+    const probeEvtFallback = events.find((e) => e.name === "network_probe");
+    if (!probeEvtFallback || probeEvtFallback.params.result !== "ok" || probeEvtFallback.params.fallback_used !== true) {
+      throw new Error(`Expected network_probe fallback_used=true, got ${JSON.stringify(probeEvtFallback)}`);
+    }
 
-    // Fast.com captive portal should NOT fall back to Cloudflare
+    // Both failed -> fallback_used: true
+    const { sandbox: sBoth, events: eBoth } = createBgSandbox();
+    sBoth.fetch = async () => { throw new TypeError("Failed to fetch"); };
+    const pBoth = await sBoth.testProbeNetwork();
+    if (pBoth.healthy || pBoth.fallbackUsed !== true) {
+      throw new Error(`Expected dual-failed probe fallbackUsed=true, got ${JSON.stringify(pBoth)}`);
+    }
+    await sBoth.testRunWatchdogCycle();
+    const probeEvtBoth = eBoth.find((e) => e.name === "network_probe");
+    if (!probeEvtBoth || probeEvtBoth.params.result !== "fail" || probeEvtBoth.params.fallback_used !== true) {
+      throw new Error(`Expected dual-failed network_probe fallback_used=true, got ${JSON.stringify(probeEvtBoth)}`);
+    }
+
+    // Fast.com captive portal should NOT fall back -> fallback_used: false
+    const { sandbox: sCap, events: eCap } = createBgSandbox();
     let cfProbeCalled = false;
-    sandbox.fetch = async (url) => {
+    sCap.fetch = async (url) => {
       if (url === "https://fast.com/favicon.ico") {
         return { ok: true, url: "https://captive.local/login", body: { cancel: async () => {} } };
       }
       cfProbeCalled = true;
       return { ok: true, url, body: { cancel: async () => {} } };
     };
-    const captiveProbe = await sandbox.testProbeNetwork();
-    if (captiveProbe.healthy || captiveProbe.errorType !== "captive_portal" || cfProbeCalled) {
+    const captiveProbe = await sCap.testProbeNetwork();
+    if (captiveProbe.healthy || captiveProbe.errorType !== "captive_portal" || captiveProbe.fallbackUsed !== false || cfProbeCalled) {
       throw new Error(`Captive portal probe should fail immediately without fallback: ${JSON.stringify(captiveProbe)}`);
+    }
+    await sCap.testRunWatchdogCycle();
+    const probeEvtCap = eCap.find((e) => e.name === "network_probe");
+    if (!probeEvtCap || probeEvtCap.params.result !== "fail" || probeEvtCap.params.fallback_used !== false) {
+      throw new Error(`Expected captive portal network_probe fallback_used=false, got ${JSON.stringify(probeEvtCap)}`);
+    }
+  }
+
+  // 8b. wake_success GA4 event reports fallback_used (primary vs. fallback)
+  {
+    const { sandbox: sPrim, events: ePrim } = createBgSandbox();
+    sPrim.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u === "https://fast.com/") return { ok: true, text: async () => "" };
+      if (hostOf(u) === "api.fast.com") {
+        return { ok: true, json: async () => ({ targets: [{ url: "https://edge.nflxvideo.net/speedtest?c=1" }] }) };
+      }
+      if (hostOf(u) === "edge.nflxvideo.net") {
+        const size = opts.method === "GET" ? 128_000 : 0;
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(size) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    await sPrim.testRunSpeedNudge({ fullTest: false, trigger: "auto" });
+    const primEvt = ePrim.find((e) => e.name === "wake_success");
+    if (!primEvt || primEvt.params.fallback_used !== false || "wake_provider" in primEvt.params) {
+      throw new Error(`Expected primary wake_success fallback_used=false, got ${JSON.stringify(primEvt)}`);
+    }
+
+    const { sandbox: sFb, events: eFb } = createBgSandbox();
+    sFb.fetch = async (url) => {
+      const u = String(url);
+      if (["fast.com", "api.fast.com"].includes(hostOf(u))) return { ok: false, status: 403 };
+      if (u.startsWith("https://speed.cloudflare.com/__down")) {
+        const bytes = Number(new URL(u).searchParams.get("bytes") || 0);
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(bytes) };
+      }
+      if (u === "https://speed.cloudflare.com/__up") {
+        return { ok: true, url: u, arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+    await sFb.testRunSpeedNudge({ fullTest: false, trigger: "auto" });
+    const fbEvt = eFb.find((e) => e.name === "wake_success");
+    if (!fbEvt || fbEvt.params.fallback_used !== true || "wake_provider" in fbEvt.params) {
+      throw new Error(`Expected fallback wake_success fallback_used=true, got ${JSON.stringify(fbEvt)}`);
     }
   }
 
