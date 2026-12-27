@@ -311,6 +311,11 @@ async function runNow() {
   try {
     const response = await sendMessage({ type: "runNow" });
     if (!response?.ok) throw new Error(response?.error || "Could not wake Wi‑Fi.");
+    if (response.skipped) {
+      // Another wake is already running: not an error, nothing to refresh.
+      flashStatus("A wake-up is already running, please wait");
+      return;
+    }
     await loadMonitoringState();
     flashStatus("Wi‑Fi awake");
     void checkAndShowRatingPrompt();

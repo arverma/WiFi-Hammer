@@ -178,7 +178,10 @@ function buildWakeFailureParams({ trigger, classified, error, attemptCount, time
   }
   
   // Always include error_name and error_msg for all error types
-  const rawName = error && typeof error === "object" && error.name ? error.name : typeof error;
+  const hasError = error !== null && error !== undefined;
+  const rawName = !hasError
+    ? "none"
+    : (typeof error === "object" && error.name ? error.name : typeof error);
   params.error_name = scrubErrorText(rawName, 40) || "unknown";
   params.error_msg = scrubErrorText(error instanceof Error ? error.message : error, 100) || "none";
   
@@ -335,7 +338,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.type === "runNow") {
     void runSpeedNudge({ fullTest: true })
-      .then((result) => sendResponse({ ok: true, result }))
+      .then((result) => sendResponse(result?.skipped
+        ? { ok: true, skipped: true, reason: result.reason }
+        : { ok: true, result }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
@@ -527,14 +532,14 @@ async function runWatchdogCycle() {
 async function runSpeedNudge({ fullTest = false, trigger } = {}) {
   const wakeTrigger = trigger || (fullTest ? "manual" : "auto");
   if (measurementInFlight) {
-    logBackgroundDiagnostic("wake_aborted", { reason: "already_running" });
-    sendAnalyticsEvent("wake_failure", buildWakeFailureParams({
+    // Overlap is a skip, not a failure: the running wake already covers this one.
+    // Returns before the attempt counter so skips never inflate attempts.
+    logBackgroundDiagnostic("wake_skipped", { mode: wakeTrigger, reason: "already_running" });
+    sendAnalyticsEvent("wake_skipped", {
       trigger: wakeTrigger,
-      classified: { errorType: "already_running" },
-      attemptCount: 0,
-      fallbackUsed: false
-    }), QUEUED_EVENT_OPTIONS);
-    throw new Error("A wake-up is already running.");
+      reason: "already_running"
+    }, QUEUED_EVENT_OPTIONS);
+    return { skipped: true, reason: "already_running" };
   }
   measurementInFlight = true;
   wakeRun.attempts = 0;

@@ -135,7 +135,13 @@ if (context.testCategorizeWakeError(new Error("Could not wake Wi‑Fi this time.
   const p2 = context.testBuildWakeFailureParams({ trigger: "watchdog", classified: { errorType: "other" }, error: new Error("boom at https://a.b/c?token=zz from 192.168.1.5 via edge.nflxvideo.net"), attemptCount: 1 });
   assertEq(p2.error_name, "Error", "params error_name");
   if (/https?:|192\.168|token|nflxvideo/.test(p2.error_msg)) throw new Error(`error_msg not scrubbed: ${p2.error_msg}`);
-  assertEq(context.testBuildWakeFailureParams({ trigger: "manual" }).error_type, "other", "error_type always set");
+  const noErrorParams = context.testBuildWakeFailureParams({ trigger: "manual" });
+  assertEq(noErrorParams.error_type, "other", "error_type always set");
+  assertEq(noErrorParams.error_name, "none", "error_name defaults to none without error");
+  assertEq(noErrorParams.error_msg, "none", "error_msg defaults to none without error");
+  const nullErrorParams = context.testBuildWakeFailureParams({ trigger: "auto", error: null });
+  assertEq(nullErrorParams.error_name, "none", "error_name defaults to none for null error");
+  assertEq(nullErrorParams.error_msg, "none", "error_msg defaults to none for null error");
 
   // Aggregate error classification: classify by most common underlying cause
   const aggErr1 = new Error("All targets failed");
@@ -185,8 +191,8 @@ if (!analytics.isUrlOrIp("https://fast.com/app.js") || !analytics.isUrlOrIp("htt
 if (analytics.isUrlOrIp("manual") || analytics.isUrlOrIp("timeout") || analytics.isUrlOrIp("1.0.5")) {
   throw new Error("isUrlOrIp falsely flagged valid event params");
 }
-if (JSON.parse(fs.readFileSync("manifest.json", "utf8")).version !== "1.0.9") {
-  throw new Error("Manifest version is not 1.0.9");
+if (JSON.parse(fs.readFileSync("manifest.json", "utf8")).version !== "1.0.11") {
+  throw new Error("Manifest version is not 1.0.11");
 }
 const popupCss = fs.readFileSync("popup.css", "utf8");
 if (!popupCss.includes("body.hammering:not(:hover)") || !popupCss.includes("body.hammering:not(:hover) .btn-speed-test[aria-busy=\"true\"] img")) {
@@ -782,7 +788,7 @@ Promise.all([
           setUninstallURL: async () => {},
           getPlatformInfo: async () => ({ os: "mac" }),
           getBrowserInfo: async () => ({ browser: "Chrome", version: "131.0.6778.86" }),
-          getManifest: () => ({ version: "1.0.9" })
+          getManifest: () => ({ version: "1.0.11" })
         },
         alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } },
         storage: {
@@ -1182,6 +1188,45 @@ Promise.all([
     if (/fast\.com|cloudflare/i.test(popupHtml) || /fast\.com|cloudflare/i.test(popupJs)) {
       throw new Error("User-facing popup UI must not contain Fast.com or Cloudflare branding");
     }
+    if (!popupJs.includes("response.skipped") || !popupJs.includes("A wake-up is already running, please wait")) {
+      throw new Error("popup.js must handle skipped overlapping wake responses");
+    }
+  }
+
+  // 10. Overlapping wake emits wake_skipped (not wake_failure) and returns skipped
+  {
+    const { sandbox, events, logs } = createBgSandbox();
+    let releaseFetch;
+    const gate = new Promise((resolve) => { releaseFetch = resolve; });
+    // Hold measurementInFlight by hanging the in-flight wake on a deferred fetch.
+    sandbox.fetch = async (url) => {
+      const u = String(url);
+      if (u === "https://fast.com/" || u.includes("fast.com")) {
+        await gate;
+        return { ok: true, text: async () => "" };
+      }
+      await gate;
+      throw new Error(`Unexpected URL while testing overlap: ${u}`);
+    };
+    const first = sandbox.testRunSpeedNudge({ fullTest: true, trigger: "manual" });
+    // Yield so the first wake sets measurementInFlight before the overlap call.
+    await new Promise((r) => setImmediate(r));
+    const overlap = await sandbox.testRunSpeedNudge({ fullTest: true, trigger: "manual" });
+    if (!overlap?.skipped || overlap.reason !== "already_running") {
+      throw new Error(`Expected skipped already_running, got ${JSON.stringify(overlap)}`);
+    }
+    const skipEvt = events.find((e) => e.name === "wake_skipped");
+    if (!skipEvt || skipEvt.params.trigger !== "manual" || skipEvt.params.reason !== "already_running") {
+      throw new Error(`Expected wake_skipped event, got ${JSON.stringify(skipEvt)}`);
+    }
+    if (events.some((e) => e.name === "wake_failure" && e.params?.error_type === "already_running")) {
+      throw new Error("Overlap must not emit wake_failure for already_running");
+    }
+    if (!logs.some((l) => l.event === "wake_skipped" && l.details?.reason === "already_running")) {
+      throw new Error("Expected wake_skipped diagnostic log");
+    }
+    releaseFetch();
+    await first.catch(() => {});
   }
 
   console.log("cloudflare fallback tests passed");
